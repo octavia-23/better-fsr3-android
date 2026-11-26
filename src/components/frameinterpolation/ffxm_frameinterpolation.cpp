@@ -136,8 +136,7 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     FFXM_RETURN_ON_ERROR(dispatchDescription->reconstructedPrevNearestDepth.resource, FFXM_ERROR_INVALID_ARGUMENT);
 
     auto* priv = reinterpret_cast<FfxmFrameInterpolationContext_Private*>(context);
-    priv->frameIndex++;
-    priv->firstExecution = false;
+    const bool isReset = (dispatchDescription->reset || priv->firstExecution);
 
     // Stage constant buffer
     FrameInterpolationConstants constants = {};
@@ -146,9 +145,12 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     constants.fInvDisplaySize[0] = 1.0f / static_cast<float>(priv->contextDescription.maxDisplaySize.width);
     constants.fInvDisplaySize[1] = 1.0f / static_cast<float>(priv->contextDescription.maxDisplaySize.height);
     constants.fInterpolationTime = dispatchDescription->interpolationTime > 0.0f ? dispatchDescription->interpolationTime : 0.5f;
-    constants.uReset = (dispatchDescription->reset || priv->firstExecution) ? 1 : 0;
+    constants.uReset = isReset ? 1u : 0u;
     constants.fDepthThreshold = 0.05f;
     constants.fMotionScale = 1.0f;
+
+    priv->frameIndex++;
+    priv->firstExecution = false;
 
     priv->constantBuffer.num32BitEntries = static_cast<uint32_t>(sizeof(FrameInterpolationConstants) / sizeof(uint32_t));
     std::memcpy(priv->constantBuffer.data, &constants, sizeof(FrameInterpolationConstants));

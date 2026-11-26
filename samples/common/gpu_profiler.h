@@ -528,6 +528,11 @@ private:
                 const uint32_t eq = FFXM_PROFILING_QUERY_PASS_END(p);
                 const bool sqAvail = (results[sq].available != 0);
                 const bool eqAvail = (results[eq].available != 0);
+                if (!sqAvail && !eqAvail) {
+                    // Pass was intentionally fused/skipped (e.g., ShadingChange fused into PrepareReactivity)
+                    timing.passMs[p] = 0.0;
+                    continue;
+                }
                 FfxmGpuTimestampCalculationResult pr = ffxmCalculateGpuTimestampDelta(
                     results[sq].timestamp,
                     results[eq].timestamp,

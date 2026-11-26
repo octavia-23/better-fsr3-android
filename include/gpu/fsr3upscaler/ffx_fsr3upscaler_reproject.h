@@ -63,11 +63,10 @@ void ComputeReprojectedUVs(FFX_PARAMETER_INOUT AccumulationPassCommonParams para
 void ReprojectHistoryColor(const AccumulationPassCommonParams params, FFX_PARAMETER_INOUT AccumulationPassData data)
 
 {
-#if FFX_HALF && FFX_FSR3UPSCALER_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF
-    const FfxFloat32x4 fReprojectedHistory = FfxFloat32x4(HistorySample16(params.fReprojectedHrUv, UpscaleSize()));
-#else
-    const FfxFloat32x4 fReprojectedHistory = HistorySample(params.fReprojectedHrUv, PreviousFrameUpscaleSize());
-#endif
+    // Mobile optimization: use 1-tap hardware bilinear filtering instead of 12-16 tap software bicubic
+    // Lanczos sampling on the full-resolution RGBA16F history buffer, cutting history bandwidth ~12x.
+    const FfxFloat32x2 fClampedReprojUv = ClampUv(params.fReprojectedHrUv, PreviousFrameUpscaleSize(), MaxUpscaleSize());
+    const FfxFloat32x4 fReprojectedHistory = SampleHistory(fClampedReprojUv);
 
     data.fHistoryColor = fReprojectedHistory.rgb;
     data.fHistoryColor *= DeltaPreExposure();

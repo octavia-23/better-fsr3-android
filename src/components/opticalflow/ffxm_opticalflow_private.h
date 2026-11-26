@@ -13,7 +13,8 @@ struct OpticalflowConstants {
     float    fInvResolution[2];
     uint32_t uFrameIndex;
     float    fSceneChangeThreshold;
-    float    padding[2];
+    uint32_t uReset;
+    uint32_t padding;
 };
 
 struct FfxmOpticalflowContext_Private {
@@ -21,6 +22,8 @@ struct FfxmOpticalflowContext_Private {
     FfxmOpticalflowContextDescription  contextDescription;
     uint32_t                           effectContextId;
     uint32_t                           frameIndex;
+    uint32_t                           quarterWidth;
+    uint32_t                           quarterHeight;
     bool                               firstExecution;
     FfxmResourceInternal               opticalFlowPyramid;
     FfxmResourceInternal               sceneChangeHist;

@@ -32,9 +32,15 @@ void Accumulate(const AccumulationPassCommonParams params, FFX_PARAMETER_INOUT A
     data.fHistoryColor      = RGBToYCoCg(Tonemap(YCoCgToRGB(data.fHistoryColor)));
 #endif
 
+#if FFX_HALF
+    const FFX_MIN16_F  fAlpha16       = FFX_MIN16_F(ffxSaturate(data.fUpsampledWeight / data.fHistoryWeight));
+    FFX_MIN16_F3       fHistoryCol16  = ffxLerp(FFX_MIN16_F3(data.fHistoryColor), FFX_MIN16_F3(data.fUpsampledColor), fAlpha16);
+    data.fHistoryColor = FfxFloat32x3(YCoCgToRGB(fHistoryCol16));
+#else
     const FfxFloat32 fAlpha = ffxSaturate(data.fUpsampledWeight / data.fHistoryWeight);
     data.fHistoryColor      = ffxLerp(data.fHistoryColor, data.fUpsampledColor, fAlpha);
     data.fHistoryColor      = YCoCgToRGB(data.fHistoryColor);
+#endif
 
 #if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
     data.fHistoryColor      = InverseTonemap(data.fHistoryColor);
@@ -46,10 +52,35 @@ void RectifyHistory(
     FFX_PARAMETER_INOUT AccumulationPassData data
 )
 {
+#if FFX_HALF
+    const FFX_MIN16_F f4kVelocityFactor    = FFX_MIN16_F(ffxSaturate(params.f4KVelocity / 20.0f));
+    const FFX_MIN16_F fDistanceFactor      = FFX_MIN16_F(ffxSaturate(0.75f - params.fFarthestDepthInMeters / 20.0f));
+    const FFX_MIN16_F fAccumulationFactor  = FFX_MIN16_F(1.0f - params.fAccumulation);
+    const FFX_MIN16_F fReactiveFactor      = sqrt(FFX_MIN16_F(params.fReactiveMask));
+    const FFX_MIN16_F fShadingChangeFactor = FFX_MIN16_F(params.fShadingChange);
+    const FFX_MIN16_F fBoxScaleT           = ffxMax(f4kVelocityFactor, ffxMax(fDistanceFactor, ffxMax(fAccumulationFactor, ffxMax(fReactiveFactor, fShadingChangeFactor))));
+
+    const FFX_MIN16_F  fBoxScale     = ffxLerp(FFX_MIN16_F(3.0f), FFX_MIN16_F(1.0f), fBoxScaleT);
+    const FFX_MIN16_F3 fScaledBoxVec = FFX_MIN16_F3(data.clippingBox.boxVec) * FFX_MIN16_F3(1.7f, 1.0f, 1.0f) * fBoxScale;
+    const FFX_MIN16_F3 fBoxCenter16  = FFX_MIN16_F3(data.clippingBox.boxCenter);
+    const FFX_MIN16_F3 fHistory16    = FFX_MIN16_F3(data.fHistoryColor);
+
+    const FFX_MIN16_F3 fClampedScaledBoxVec     = ffxMax(fScaledBoxVec, FFX_MIN16_F3(1e-4f, 1e-4f, 1e-4f));
+    const FFX_MIN16_F3 fTransformedHistoryColor = (fHistory16 - fBoxCenter16) / fClampedScaledBoxVec;
+
+    const FFX_MIN16_F fTransformedLenSq = dot(fTransformedHistoryColor, fTransformedHistoryColor);
+    if (fTransformedLenSq > FFX_MIN16_F(1.0f)) {
+        const FFX_MIN16_F3 fClampedHistoryColor      = fTransformedHistoryColor * inversesqrt(fTransformedLenSq);
+        const FFX_MIN16_F3 fFinalClampedHistoryColor = (fClampedHistoryColor * fScaledBoxVec) + fBoxCenter16;
+
+        const FFX_MIN16_F fHistoryContribution = FFX_MIN16_F(ffxMax(params.fLumaInstabilityFactor, data.fLockContributionThisFrame) * params.fAccumulation * (1.0f - params.fDisocclusion));
+        data.fHistoryColor = FfxFloat32x3(ffxLerp(fFinalClampedHistoryColor, fHistory16, ffxSaturate(fHistoryContribution)));
+    }
+#else
     const FfxFloat32 f4kVelocityFactor = ffxSaturate(params.f4KVelocity / 20.0f);
     const FfxFloat32 fDistanceFactor        = ffxSaturate(0.75f - params.fFarthestDepthInMeters / 20.0f);
     const FfxFloat32 fAccumulationFactor    = 1.0f - params.fAccumulation;
-    const FfxFloat32 fReactiveFactor        = ffxPow(params.fReactiveMask, 1.0f / 2.0f);
+    const FfxFloat32 fReactiveFactor        = sqrt(params.fReactiveMask);
     const FfxFloat32 fShadingChangeFactor   = params.fShadingChange;
     const FfxFloat32 fBoxScaleT             = ffxMax(f4kVelocityFactor, ffxMax(fDistanceFactor, ffxMax(fAccumulationFactor, ffxMax(fReactiveFactor, fShadingChangeFactor))));
     
@@ -59,14 +90,16 @@ void RectifyHistory(
     const FfxFloat32x3 fClampedScaledBoxVec     = ffxMax(fScaledBoxVec, FfxFloat32x3(1.193e-7f, 1.193e-7f, 1.193e-7f));
     const FfxFloat32x3 fTransformedHistoryColor = (data.fHistoryColor - data.clippingBox.boxCenter) / fClampedScaledBoxVec;
 
-    if (length(fTransformedHistoryColor)>1.f) {
-        const FfxFloat32x3 fClampedHistoryColor = normalize(fTransformedHistoryColor);
+    const FfxFloat32 fTransformedLenSq = dot(fTransformedHistoryColor, fTransformedHistoryColor);
+    if (fTransformedLenSq > 1.0f) {
+        const FfxFloat32x3 fClampedHistoryColor = fTransformedHistoryColor * inversesqrt(fTransformedLenSq);
         const FfxFloat32x3 fFinalClampedHistoryColor = (fClampedHistoryColor * fScaledBoxVec) + data.clippingBox.boxCenter;
 
         // Scale history color using rectification info, also using accumulation mask to avoid potential invalid color protection
         const FfxFloat32 fHistoryContribution = ffxMax(params.fLumaInstabilityFactor, data.fLockContributionThisFrame) * params.fAccumulation * (1 - params.fDisocclusion);
         data.fHistoryColor = ffxLerp(fFinalClampedHistoryColor, data.fHistoryColor, ffxSaturate(fHistoryContribution));
     }
+#endif
 }
 
 void UpdateLockStatus(AccumulationPassCommonParams params, FFX_PARAMETER_INOUT AccumulationPassData data)

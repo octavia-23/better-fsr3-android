@@ -29,6 +29,8 @@ FfxmErrorCode ffxmOpticalflowContextCreate(
     priv->contextDescription = *contextDescription;
     priv->effectContextId = 0;
     priv->frameIndex = 0;
+    priv->quarterWidth = (contextDescription->resolution.width + 3u) / 4u;
+    priv->quarterHeight = (contextDescription->resolution.height + 3u) / 4u;
     priv->firstExecution = true;
     priv->opticalFlowPyramid.internalIndex = -1;
     priv->sceneChangeHist.internalIndex = -1;
@@ -58,8 +60,8 @@ FfxmErrorCode ffxmOpticalflowContextCreate(
         resDesc.heapType = FFXM_HEAP_TYPE_DEFAULT;
         resDesc.resourceDescription.type = FFXM_RESOURCE_TYPE_TEXTURE2D;
         resDesc.resourceDescription.format = FFXM_SURFACE_FORMAT_R16G16_FLOAT;
-        resDesc.resourceDescription.width = contextDescription->resolution.width;
-        resDesc.resourceDescription.height = contextDescription->resolution.height;
+        resDesc.resourceDescription.width = priv->quarterWidth;
+        resDesc.resourceDescription.height = priv->quarterHeight;
         resDesc.resourceDescription.mipCount = 4;
         resDesc.resourceDescription.flags = FFXM_RESOURCE_FLAGS_ALIASABLE;
         resDesc.resourceDescription.usage = FFXM_RESOURCE_USAGE_UAV;
@@ -92,8 +94,11 @@ FfxmErrorCode ffxmOpticalflowContextCreate(
         FfxmPipelineDescription pipelineDescription = {};
         pipelineDescription.contextFlags = contextDescription->flags;
         pipelineDescription.stage = FFXM_BIND_COMPUTE_SHADER_STAGE;
-        pipelineDescription.samplerCount = 0;
-        pipelineDescription.samplers = nullptr;
+        pipelineDescription.samplerCount = 1;
+        FfxmSamplerDescription samplerDescs[1] = {
+            { 0, FFXM_FILTER_TYPE_MINMAGMIP_LINEAR, FFXM_ADDRESS_MODE_CLAMP, FFXM_ADDRESS_MODE_CLAMP, FFXM_ADDRESS_MODE_CLAMP, FFXM_BIND_COMPUTE_SHADER_STAGE }
+        };
+        pipelineDescription.samplers = samplerDescs;
 
         pipelineDescription.rootConstantBufferCount = 1;
         FfxmRootConstantDescription rootConstantDescs[1] = {
@@ -146,17 +151,20 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
     FFXM_RETURN_ON_ERROR(dispatchDescription->opticalFlowVector.resource, FFXM_ERROR_INVALID_ARGUMENT);
 
     auto* priv = reinterpret_cast<FfxmOpticalflowContext_Private*>(context);
-    priv->frameIndex++;
-    priv->firstExecution = false;
+    const bool isReset = (dispatchDescription->reset || priv->firstExecution);
 
-    // Stage constant buffer
+    // Stage constant buffer (quarter-resolution 4-level pyramid)
     OpticalflowConstants constants = {};
-    constants.iResolution[0] = static_cast<int32_t>(priv->contextDescription.resolution.width);
-    constants.iResolution[1] = static_cast<int32_t>(priv->contextDescription.resolution.height);
-    constants.fInvResolution[0] = 1.0f / static_cast<float>(priv->contextDescription.resolution.width);
-    constants.fInvResolution[1] = 1.0f / static_cast<float>(priv->contextDescription.resolution.height);
+    constants.iResolution[0] = static_cast<int32_t>(priv->quarterWidth);
+    constants.iResolution[1] = static_cast<int32_t>(priv->quarterHeight);
+    constants.fInvResolution[0] = 1.0f / static_cast<float>(priv->quarterWidth);
+    constants.fInvResolution[1] = 1.0f / static_cast<float>(priv->quarterHeight);
     constants.uFrameIndex = priv->frameIndex;
     constants.fSceneChangeThreshold = 0.25f;
+    constants.uReset = isReset ? 1u : 0u;
+
+    priv->frameIndex++;
+    priv->firstExecution = false;
 
     priv->constantBuffer.num32BitEntries = static_cast<uint32_t>(sizeof(OpticalflowConstants) / sizeof(uint32_t));
     std::memcpy(priv->constantBuffer.data, &constants, sizeof(OpticalflowConstants));
@@ -176,12 +184,12 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
         }
     }
 
-    const uint32_t dispatchX = (priv->contextDescription.resolution.width + 7) / 8;
-    const uint32_t dispatchY = (priv->contextDescription.resolution.height + 7) / 8;
+    const uint32_t dispatchX = (priv->quarterWidth + 7) / 8;
+    const uint32_t dispatchY = (priv->quarterHeight + 7) / 8;
 
     // Schedule optical flow prepare and search GPU jobs
     if (priv->backendInterface.fpScheduleGpuJob) {
-        // 1. Prepare job (luminance pyramid & SCD)
+        // 1. Prepare job (4-level quarter-res luminance pyramid & SCD)
         FfxmGpuJobDescription jobPrepare = {};
         jobPrepare.jobType = FFXM_GPU_JOB_COMPUTE;
         jobPrepare.computeJobDescriptor.pipeline = priv->pipelinePrepare;
@@ -194,11 +202,23 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
 
         jobPrepare.computeJobDescriptor.uavTextures[0] = priv->opticalFlowPyramid;
         jobPrepare.computeJobDescriptor.uavTextureMips[0] = 0;
-        std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[0], L"rw_optical_flow_pyramid");
+        std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[0], L"rw_optical_flow_pyramid_mip0");
 
-        jobPrepare.computeJobDescriptor.uavTextures[1] = dispatchDescription->opticalFlowSCD.resource ? regFlowScd : priv->sceneChangeHist;
-        jobPrepare.computeJobDescriptor.uavTextureMips[1] = 0;
-        std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[1], L"rw_scene_change_detection");
+        jobPrepare.computeJobDescriptor.uavTextures[1] = priv->opticalFlowPyramid;
+        jobPrepare.computeJobDescriptor.uavTextureMips[1] = 1;
+        std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[1], L"rw_optical_flow_pyramid_mip1");
+
+        jobPrepare.computeJobDescriptor.uavTextures[2] = priv->opticalFlowPyramid;
+        jobPrepare.computeJobDescriptor.uavTextureMips[2] = 2;
+        std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[2], L"rw_optical_flow_pyramid_mip2");
+
+        jobPrepare.computeJobDescriptor.uavTextures[3] = priv->opticalFlowPyramid;
+        jobPrepare.computeJobDescriptor.uavTextureMips[3] = 3;
+        std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[3], L"rw_optical_flow_pyramid_mip3");
+
+        jobPrepare.computeJobDescriptor.uavTextures[4] = dispatchDescription->opticalFlowSCD.resource ? regFlowScd : priv->sceneChangeHist;
+        jobPrepare.computeJobDescriptor.uavTextureMips[4] = 0;
+        std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[4], L"rw_scene_change_detection");
 
         jobPrepare.computeJobDescriptor.cbs[0] = priv->constantBuffer;
         std::wcscpy(jobPrepare.computeJobDescriptor.cbNames[0], L"cbOpticalFlow");

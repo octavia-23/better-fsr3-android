@@ -3556,14 +3556,10 @@ static void TestM3LumaInstabilityAndAccumulatePipelines()
         TEST_CHECK(blob.boundConstantBuffers[0] == 12);
         TEST_CHECK(blob.samplerCount == 1);
 
-        bool useLut = (opt & FSR3UPSCALER_SHADER_PERMUTATION_USE_LANCZOS_TYPE) != 0;
         bool sharpening = (opt & FSR3UPSCALER_SHADER_PERMUTATION_ENABLE_SHARPENING) != 0;
 
-        if (useLut) {
-            TEST_CHECK(blob.srvTextureCount == 8);
-        } else {
-            TEST_CHECK(blob.srvTextureCount == 7);
-        }
+        // Hardware bilinear history reprojection removes r_lanczos_lut from Accumulate across all permutations
+        TEST_CHECK(blob.srvTextureCount == 7);
 
         if (sharpening) {
             TEST_CHECK(blob.uavTextureCount == 2);
@@ -7348,17 +7344,19 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(priv->frameIndex == 1);
         TEST_CHECK(priv->firstExecution == false);
         TEST_CHECK(s_ScheduledGpuJobs.size() == 2);
-        // Prepare Pass
+        // Prepare Pass (quarter-res 4-level pyramid)
+        const uint32_t quarterW = (1920 + 3) / 4;
+        const uint32_t quarterH = (1080 + 3) / 4;
         TEST_CHECK(s_ScheduledGpuJobs[0].jobType == FFXM_GPU_JOB_COMPUTE);
         TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.pipeline.pipeline != nullptr);
-        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[0] == (1920 + 7) / 8);
-        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[1] == (1080 + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
         TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[2] == 1);
-        // Search Pass
+        // Search Pass (quarter-res coarse-to-fine search)
         TEST_CHECK(s_ScheduledGpuJobs[1].jobType == FFXM_GPU_JOB_COMPUTE);
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.pipeline.pipeline != nullptr);
-        TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[0] == (1920 + 7) / 8);
-        TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[1] == (1080 + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[2] == 1);
         TEST_CHECK(s_ExecuteGpuJobsCallCount == 1);
         TEST_CHECK(s_UnregisterResourcesCallCount == 1);
