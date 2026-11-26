@@ -219,18 +219,23 @@ bool Scene::createBlitPass(VkContext& ctx)
     setCi.pBindings    = &binding;
     VK_CHECK(vkCreateDescriptorSetLayout(ctx.device(), &setCi, nullptr, &blitSetLayout_));
 
-    VkDescriptorPoolSize poolSize = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolSize poolSize = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
     VkDescriptorPoolCreateInfo poolCi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolCi.maxSets       = 1;
+    poolCi.maxSets       = 2;
     poolCi.poolSizeCount = 1;
     poolCi.pPoolSizes    = &poolSize;
     VK_CHECK(vkCreateDescriptorPool(ctx.device(), &poolCi, nullptr, &blitPool_));
 
+    VkDescriptorSetLayout layouts[2] = {blitSetLayout_, blitSetLayout_};
+    VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSetAllocateInfo setAlloc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     setAlloc.descriptorPool     = blitPool_;
-    setAlloc.descriptorSetCount = 1;
-    setAlloc.pSetLayouts        = &blitSetLayout_;
-    VK_CHECK(vkAllocateDescriptorSets(ctx.device(), &setAlloc, &blitSet_));
+    setAlloc.descriptorSetCount = 2;
+    setAlloc.pSetLayouts        = layouts;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device(), &setAlloc, sets));
+    blitSet_    = sets[0];
+    blitSetAlt_ = sets[1];
+    blitAltView_= VK_NULL_HANDLE;
 
     VkDescriptorImageInfo imageInfo = {};
     imageInfo.sampler     = sampler_;
@@ -499,6 +504,72 @@ void Scene::recordBlit(VkCommandBuffer cmd, VkImageView swapchainView, VkExtent2
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blitPipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blitLayout_, 0, 1,
                             &blitSet_, 0, nullptr);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+}
+
+void Scene::recordBlitTarget(VkCommandBuffer cmd, const RenderTarget& target,
+                             VkImageView swapchainView, VkExtent2D extent)
+{
+    if (target.view != blitAltView_ && target.view != VK_NULL_HANDLE) {
+        VkDescriptorImageInfo imageInfo = {};
+        imageInfo.sampler     = sampler_;
+        imageInfo.imageView   = target.view;
+        imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet          = blitSetAlt_;
+        write.dstBinding      = 0;
+        write.descriptorCount = 1;
+        write.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo      = &imageInfo;
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+        blitAltView_ = target.view;
+    }
+
+    imageBarrier(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                 VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < blitFramebufferCount_; ++i) {
+        if (blitFramebuffers_[i].view == swapchainView) {
+            framebuffer = blitFramebuffers_[i].fb;
+            break;
+        }
+    }
+    if (framebuffer == VK_NULL_HANDLE) {
+        VkFramebufferCreateInfo fbCi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fbCi.renderPass      = blitPass_;
+        fbCi.attachmentCount = 1;
+        fbCi.pAttachments    = &swapchainView;
+        fbCi.width           = extent.width;
+        fbCi.height          = extent.height;
+        fbCi.layers          = 1;
+        if (vkCreateFramebuffer(device_, &fbCi, nullptr, &framebuffer) != VK_SUCCESS) {
+            LOGE("Failed to create blit framebuffer");
+            return;
+        }
+        if (blitFramebufferCount_ < 8)
+            blitFramebuffers_[blitFramebufferCount_++] = {swapchainView, framebuffer};
+    }
+
+    VkRenderPassBeginInfo begin = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    begin.renderPass  = blitPass_;
+    begin.framebuffer = framebuffer;
+    begin.renderArea  = {{0, 0}, extent};
+    vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+
+    VkViewport viewport = {0.0f, 0.0f, (float)extent.width, (float)extent.height, 0.0f, 1.0f};
+    VkRect2D scissor = {{0, 0}, extent};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blitPipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, blitLayout_, 0, 1,
+                            &blitSetAlt_, 0, nullptr);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(cmd);
 }

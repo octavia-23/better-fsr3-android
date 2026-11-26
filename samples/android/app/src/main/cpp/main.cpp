@@ -40,6 +40,7 @@ struct App {
     float camZPrev = 0.0f;
     double lastTimeSeconds = 0.0;
     ANativeWindow* window = nullptr;
+    bool     frameGenEnabled = false;
 };
 
 double nowSeconds()
@@ -68,6 +69,15 @@ bool createSizedResources(App& app)
                            arm::FFXM_FSR3UPSCALER_QUALITY_MODE_PERFORMANCE)) {
         LOGE("FSR 3.1.4 initialisation failed");
         return false;
+    }
+
+    char fgProp[PROP_VALUE_MAX] = {};
+    app.frameGenEnabled = (__system_property_get("debug.fsr3.framegen", fgProp) > 0 && fgProp[0] == '1');
+    if (app.frameGenEnabled) {
+        if (!app.upscaler.initFrameGen(app.ctx)) {
+            LOGW("Frame Generation init failed; falling back to upscaler-only mode");
+            app.frameGenEnabled = false;
+        }
     }
 
     app.frameIndex = 0; // Ensures next dispatch triggers clean temporal reset
@@ -147,7 +157,7 @@ bool initRendering(App& app, ANativeWindow* window)
 
     arm::SwapchainSync::PacingConfig pacing;
     pacing.mode = arm::SwapchainSync::PacingMode::LockTo1Vsync;
-    pacing.targetFps = 120;
+    pacing.targetFps = app.frameGenEnabled ? 60 : 120;
     app.ctx.sync().setPacingConfig(pacing);
 
     app.profiler.initFromEnvironmentOrDefaults();
@@ -272,6 +282,52 @@ void drawFrame(App& app)
             app.swapchainDirty = true;
         }
         return;
+    }
+
+    if (app.frameGenEnabled && app.upscaler.isFrameGenInitialized() && app.frameIndex > 0) {
+        if (app.upscaler.dispatchFrameGen(cmd, app.scene, 0.5f, false)) {
+            // Slot 1: Present Interpolated Frame (t = 0.5)
+            app.scene.recordBlitTarget(cmd, app.upscaler.interpolatedOutput(),
+                                       app.ctx.swapchainImageView(imageIndex), app.ctx.swapchainExtent());
+            if (!app.ctx.endFrame(imageIndex)) {
+                app.profiler.onFrameAborted(frameSlot);
+                if (app.ctx.sync().isTerminalError()) {
+                    app.renderReady = false;
+                    app.renderingTerminated = true;
+                    return;
+                }
+                app.swapchainDirty = true;
+                return;
+            }
+            if (profilingActive) {
+                app.profiler.onFrameSubmitted(frameSlot, profilingDesc.mode, app.frameIndex);
+            }
+
+            // Slot 2: Acquire next swapchain image and present Real Frame (t = 1.0)
+            uint32_t realImageIndex = 0;
+            if (!app.ctx.beginFrame(&realImageIndex)) {
+                if (app.ctx.sync().isTerminalError()) {
+                    app.renderReady = false;
+                    app.renderingTerminated = true;
+                    return;
+                }
+                app.swapchainDirty = true;
+                return;
+            }
+            VkCommandBuffer realCmd = app.ctx.commandBuffer();
+            app.scene.recordBlit(realCmd, app.ctx.swapchainImageView(realImageIndex), app.ctx.swapchainExtent());
+            if (!app.ctx.endFrame(realImageIndex)) {
+                if (app.ctx.sync().isTerminalError()) {
+                    app.renderReady = false;
+                    app.renderingTerminated = true;
+                    return;
+                }
+                app.swapchainDirty = true;
+            }
+
+            ++app.frameIndex;
+            return;
+        }
     }
 
     app.scene.recordBlit(cmd, app.ctx.swapchainImageView(imageIndex),

@@ -363,6 +363,7 @@ bool Fsr3Upscaler::dispatch(VkCommandBuffer cmd, const Scene& scene, VkExtent2D 
 
 void Fsr3Upscaler::destroy()
 {
+    destroyFrameGen();
     if (contextCreated_ && context_) {
         if (device_ != VK_NULL_HANDLE)
             vkDeviceWaitIdle(device_);
@@ -376,4 +377,181 @@ void Fsr3Upscaler::destroy()
     scratchBuffer_.clear();
     pVkCtx_ = nullptr;
     device_ = VK_NULL_HANDLE;
+}
+
+bool Fsr3Upscaler::initFrameGen(VkContext& ctx)
+{
+    if (!contextCreated_ || displayExtent_.width == 0 || displayExtent_.height == 0)
+        return false;
+
+    destroyFrameGen();
+
+    const VkImageUsageFlags uavSampledUsage =
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    const VkExtent2D quarterExtent = {
+        (displayExtent_.width + 3u) / 4u,
+        (displayExtent_.height + 3u) / 4u
+    };
+
+    if (!createTarget(ctx, opticalFlowOutput_, VK_FORMAT_R16G16_SFLOAT, quarterExtent,
+                      uavSampledUsage, VK_IMAGE_ASPECT_COLOR_BIT)) {
+        LOGE("Failed to allocate opticalFlowOutput_");
+        destroyFrameGen();
+        return false;
+    }
+
+    if (!createTarget(ctx, interpolatedOutput_, VK_FORMAT_R16G16B16A16_SFLOAT, displayExtent_,
+                      uavSampledUsage, VK_IMAGE_ASPECT_COLOR_BIT)) {
+        LOGE("Failed to allocate interpolatedOutput_");
+        destroyFrameGen();
+        return false;
+    }
+
+    ofContext_ = std::make_unique<FfxmOpticalflowContext>();
+    std::memset(ofContext_.get(), 0, sizeof(FfxmOpticalflowContext));
+    FfxmOpticalflowContextDescription ofDesc = {};
+    ofDesc.flags            = FFXM_OPTICALFLOW_ENABLE_HALF_PRECISION;
+    ofDesc.resolution       = {displayExtent_.width, displayExtent_.height};
+    ofDesc.backendInterface = interface_;
+    FfxmErrorCode err = ffxmOpticalflowContextCreate(ofContext_.get(), &ofDesc);
+    if (err != FFXM_OK) {
+        LOGE("ffxmOpticalflowContextCreate failed: 0x%08X", (unsigned)err);
+        ofContext_.reset();
+        destroyFrameGen();
+        return false;
+    }
+
+    fiContext_ = std::make_unique<FfxmFrameInterpolationContext>();
+    std::memset(fiContext_.get(), 0, sizeof(FfxmFrameInterpolationContext));
+    FfxmFrameInterpolationContextDescription fiDesc = {};
+    fiDesc.flags            = FFXM_FRAMEINTERPOLATION_ENABLE_HALF_PRECISION;
+    fiDesc.maxDisplaySize   = {displayExtent_.width, displayExtent_.height};
+    fiDesc.backendInterface = interface_;
+    err = ffxmFrameInterpolationContextCreate(fiContext_.get(), &fiDesc);
+    if (err != FFXM_OK) {
+        LOGE("ffxmFrameInterpolationContextCreate failed: 0x%08X", (unsigned)err);
+        ffxmOpticalflowContextDestroy(ofContext_.get());
+        ofContext_.reset();
+        fiContext_.reset();
+        destroyFrameGen();
+        return false;
+    }
+
+    frameGenInitialized_   = true;
+    frameGenFirstDispatch_ = true;
+    LOGI("FSR 3.1.4 Frame Generation initialized (%ux%u display, %ux%u 1/4-res optical flow)",
+         displayExtent_.width, displayExtent_.height, quarterExtent.width, quarterExtent.height);
+    return true;
+}
+
+void Fsr3Upscaler::destroyFrameGen()
+{
+    if (device_ != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(device_);
+    }
+    if (fiContext_) {
+        ffxmFrameInterpolationContextDestroy(fiContext_.get());
+        fiContext_.reset();
+    }
+    if (ofContext_) {
+        ffxmOpticalflowContextDestroy(ofContext_.get());
+        ofContext_.reset();
+    }
+    if (device_ != VK_NULL_HANDLE) {
+        destroyTarget(device_, opticalFlowOutput_);
+        destroyTarget(device_, interpolatedOutput_);
+    }
+    frameGenInitialized_   = false;
+    frameGenFirstDispatch_ = true;
+}
+
+bool Fsr3Upscaler::dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
+                                    float interpolationTime, bool reset)
+{
+    if (!frameGenInitialized_ || !ofContext_ || !fiContext_)
+        return false;
+
+    static wchar_t kOfColorName[]      = L"OF_Color";
+    static wchar_t kOfVecName[]        = L"OF_Vector";
+    static wchar_t kFiBackBufName[]    = L"FI_BackBuffer";
+    static wchar_t kFiInterpOutName[]  = L"FI_InterpolatedOutput";
+    static wchar_t kFiDilatedDepth[]   = L"FI_DilatedDepth";
+    static wchar_t kFiDilatedMv[]      = L"FI_DilatedMV";
+    static wchar_t kFiReconDepth[]     = L"FI_ReconDepth";
+
+    const FfxmResourceFlags ofFlags = frameGenFirstDispatch_ ? FFXM_RESOURCE_FLAGS_UNDEFINED : FFXM_RESOURCE_FLAGS_NONE;
+    const FfxmResourceStates ofState = frameGenFirstDispatch_ ? FFXM_RESOURCE_STATE_GENERIC_READ : FFXM_RESOURCE_STATE_UNORDERED_ACCESS;
+
+    FfxmOpticalflowDispatchDescription ofDisp = {};
+    ofDisp.commandList       = ffxmGetCommandListVK(cmd);
+    ofDisp.color             = wrap(scene.output(), FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+                                    FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kOfColorName);
+    ofDisp.opticalFlowVector = wrap(opticalFlowOutput_, FFXM_SURFACE_FORMAT_R16G16_FLOAT,
+                                    FFXM_RESOURCE_USAGE_UAV, ofState, kOfVecName, ofFlags);
+    ofDisp.reset             = reset || frameGenFirstDispatch_;
+
+    FfxmErrorCode err = ffxmOpticalflowContextDispatch(ofContext_.get(), &ofDisp);
+    if (err != FFXM_OK) {
+        LOGE("ffxmOpticalflowContextDispatch failed: 0x%08X", (unsigned)err);
+        return false;
+    }
+
+    FfxmFrameInterpolationDispatchDescription fiDisp = {};
+    fiDisp.commandList                   = ffxmGetCommandListVK(cmd);
+    fiDisp.currentBackBuffer             = wrap(scene.output(), FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+                                                FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_COMPUTE_READ, kFiBackBufName);
+    fiDisp.currentInterpolatedOutput     = wrap(interpolatedOutput_, FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+                                                FFXM_RESOURCE_USAGE_UAV,
+                                                frameGenFirstDispatch_ ? FFXM_RESOURCE_STATE_GENERIC_READ : FFXM_RESOURCE_STATE_PIXEL_READ,
+                                                kFiInterpOutName,
+                                                frameGenFirstDispatch_ ? FFXM_RESOURCE_FLAGS_UNDEFINED : FFXM_RESOURCE_FLAGS_NONE);
+    fiDisp.opticalFlowVector             = wrap(opticalFlowOutput_, FFXM_SURFACE_FORMAT_R16G16_FLOAT,
+                                                FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_COMPUTE_READ, kOfVecName);
+    fiDisp.dilatedDepth                  = wrap(dilatedDepth_, FFXM_SURFACE_FORMAT_R32_FLOAT,
+                                                static_cast<FfxmResourceUsage>(FFXM_RESOURCE_USAGE_RENDERTARGET | FFXM_RESOURCE_USAGE_UAV),
+                                                FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kFiDilatedDepth);
+    fiDisp.dilatedMotionVectors          = wrap(dilatedMotionVectors_, FFXM_SURFACE_FORMAT_R16G16_FLOAT,
+                                                static_cast<FfxmResourceUsage>(FFXM_RESOURCE_USAGE_RENDERTARGET | FFXM_RESOURCE_USAGE_UAV),
+                                                FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kFiDilatedMv);
+    fiDisp.reconstructedPrevNearestDepth = wrap(reconstructedPrevNearestDepth_, FFXM_SURFACE_FORMAT_R32_UINT,
+                                                FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kFiReconDepth);
+    fiDisp.interpolationTime             = interpolationTime;
+    fiDisp.reset                         = reset || frameGenFirstDispatch_;
+
+    err = ffxmFrameInterpolationContextDispatch(fiContext_.get(), &fiDisp);
+    if (err != FFXM_OK) {
+        LOGE("ffxmFrameInterpolationContextDispatch failed: 0x%08X", (unsigned)err);
+        return false;
+    }
+
+    // Restore scene.output() to GENERAL so Scene::recordBlit can transition it cleanly for the real frame
+    VkImageMemoryBarrier restoreBarriers[2] = {};
+    restoreBarriers[0].sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    restoreBarriers[0].srcAccessMask       = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    restoreBarriers[0].dstAccessMask       = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    restoreBarriers[0].oldLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    restoreBarriers[0].newLayout           = VK_IMAGE_LAYOUT_GENERAL;
+    restoreBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    restoreBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    restoreBarriers[0].image               = scene.output().image;
+    restoreBarriers[0].subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    restoreBarriers[1].sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    restoreBarriers[1].srcAccessMask       = VK_ACCESS_SHADER_WRITE_BIT;
+    restoreBarriers[1].dstAccessMask       = VK_ACCESS_SHADER_READ_BIT;
+    restoreBarriers[1].oldLayout           = VK_IMAGE_LAYOUT_GENERAL;
+    restoreBarriers[1].newLayout           = VK_IMAGE_LAYOUT_GENERAL;
+    restoreBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    restoreBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    restoreBarriers[1].image               = interpolatedOutput_.image;
+    restoreBarriers[1].subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 2, restoreBarriers);
+
+    frameGenFirstDispatch_ = false;
+    return true;
 }

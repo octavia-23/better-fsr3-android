@@ -56,6 +56,10 @@ public:
     // Presents the upscaled result into a swapchain image.
     void recordBlit(VkCommandBuffer cmd, VkImageView swapchainView, VkExtent2D extent);
 
+    // Presents an arbitrary display-resolution RenderTarget (e.g., interpolated frame) into a swapchain image.
+    void recordBlitTarget(VkCommandBuffer cmd, const RenderTarget& target,
+                          VkImageView swapchainView, VkExtent2D extent);
+
     const RenderTarget& color()  const { return color_; }
     const RenderTarget& motion() const { return motion_; }
     const RenderTarget& depth()  const { return depth_; }
@@ -85,6 +89,8 @@ private:
     VkDescriptorSetLayout blitSetLayout_  = VK_NULL_HANDLE;
     VkDescriptorPool      blitPool_       = VK_NULL_HANDLE;
     VkDescriptorSet       blitSet_        = VK_NULL_HANDLE;
+    VkDescriptorSet       blitSetAlt_     = VK_NULL_HANDLE;
+    VkImageView           blitAltView_    = VK_NULL_HANDLE;
     VkSampler             sampler_        = VK_NULL_HANDLE;
 
     // Framebuffers for swapchain images are cached lazily, keyed by view.

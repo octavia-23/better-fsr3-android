@@ -6,6 +6,8 @@
 
 #include <host/backends/vk/ffxm_vk.h>
 #include <host/ffxm_fsr3upscaler.h>
+#include <host/ffxm_opticalflow.h>
+#include <host/ffxm_frameinterpolation.h>
 
 #include <cstdint>
 #include <memory>
@@ -133,6 +135,15 @@ public:
     const RenderTarget& dilatedMotionVectors() const { return dilatedMotionVectors_; }
     const RenderTarget& reconstructedPrevNearestDepth() const { return reconstructedPrevNearestDepth_; }
 
+    // Frame Generation (Optical Flow + Frame Interpolation) lifecycle & dispatch
+    bool initFrameGen(VkContext& ctx);
+    void destroyFrameGen();
+    bool dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
+                          float interpolationTime, bool reset);
+    bool isFrameGenInitialized() const { return frameGenInitialized_; }
+    const RenderTarget& interpolatedOutput() const { return interpolatedOutput_; }
+    const RenderTarget& opticalFlowOutput() const { return opticalFlowOutput_; }
+
 private:
     bool createTarget(VkContext& ctx, RenderTarget& rt, VkFormat format, VkExtent2D extent,
                       VkImageUsageFlags usage, VkImageAspectFlags aspect);
@@ -152,4 +163,12 @@ private:
     RenderTarget             dilatedMotionVectors_;
     RenderTarget             reconstructedPrevNearestDepth_;
     bool                     sharedResourcesInitialized_ = false;
+
+    // Frame Generation contexts and targets
+    std::unique_ptr<arm::FfxmOpticalflowContext>        ofContext_;
+    std::unique_ptr<arm::FfxmFrameInterpolationContext> fiContext_;
+    RenderTarget                                        opticalFlowOutput_;
+    RenderTarget                                        interpolatedOutput_;
+    bool                                                frameGenInitialized_ = false;
+    bool                                                frameGenFirstDispatch_ = true;
 };

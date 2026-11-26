@@ -46,7 +46,7 @@ void main()
     }
 
     // Reset frame or camera jump: pass current back buffer through directly
-    if (cbFrameInterpolation.uReset != 0) {
+    if (cbFrameInterpolation.uReset != 0u) {
         vec4 currColor = texelFetch(r_current_back_buffer, pos, 0);
         imageStore(rw_interpolated_output, pos, currColor);
         return;
@@ -54,14 +54,16 @@ void main()
 
     vec2 uv = (vec2(pos) + 0.5) * cbFrameInterpolation.fInvDisplaySize;
 
-    // 1. Fetch game dilated motion vector and optical flow vector
-    vec2 gameMv = texelFetch(r_dilated_motion_vectors, pos, 0).rg;
-    vec2 flowMv = texelFetch(r_optical_flow, pos, 0).rg;
+    // 1. Resolution-independent sampling: dilated MVs are at render res, optical flow at 1/4 display res
+    vec2 gameMv = textureLod(sampler2D(r_dilated_motion_vectors, s_LinearClamp), uv, 0.0).rg;
+    vec2 flowMv = textureLod(sampler2D(r_optical_flow, s_LinearClamp), uv, 0.0).rg;
 
-    // 2. Motion vector fusion: blend game motion vectors with optical flow
+    // 2. Consistency-checked motion vector fusion
     vec2 mv;
     if (dot(gameMv, gameMv) > 1e-7) {
-        mv = mix(gameMv, flowMv, 0.2);
+        vec2 mvDiff = flowMv - gameMv;
+        float flowTrust = (dot(mvDiff, mvDiff) < 0.0025) ? 0.2 : 0.0;
+        mv = mix(gameMv, flowMv, flowTrust);
     } else {
         mv = flowMv;
     }
@@ -69,24 +71,34 @@ void main()
 
     // 3. Bidirectional temporal coordinates at interpolationTime (typically 0.5)
     float t = clamp(cbFrameInterpolation.fInterpolationTime, 0.0, 1.0);
-    vec2 uvCurr = uv - (1.0 - t) * mv;
-    vec2 uvPrev = uv + t * mv;
-
-    // Clamp to valid screen boundaries
-    uvCurr = clamp(uvCurr, vec2(0.001), vec2(0.999));
-    uvPrev = clamp(uvPrev, vec2(0.001), vec2(0.999));
+    vec2 uvCurr = clamp(uv - (1.0 - t) * mv, vec2(0.001), vec2(0.999));
+    vec2 uvPrev = clamp(uv + t * mv,         vec2(0.001), vec2(0.999));
 
     // 4. Sample bidirectional colors
     vec4 colorCurr = textureLod(sampler2D(r_current_back_buffer, s_LinearClamp), uvCurr, 0.0);
     vec4 colorPrev = textureLod(sampler2D(r_history_color, s_LinearClamp), uvPrev, 0.0);
 
-    // 5. Depth disocclusion testing
-    float currDepth = texelFetch(r_dilated_depth, pos, 0).r;
+    // 5. Resolution-independent depth disocclusion testing + soft neighborhood inpainting
+    float currDepth = textureLod(sampler2D(r_dilated_depth, s_PointClamp), uv, 0.0).r;
     float prevDepth = textureLod(sampler2D(r_reconstructed_prev_nearest_depth, s_PointClamp), uvPrev, 0.0).r;
     float depthDelta = abs(currDepth - prevDepth);
 
-    // If disoccluded, geometry was newly revealed in current frame: fallback to current frame
-    float wPrev = (depthDelta > cbFrameInterpolation.fDepthThreshold) ? 0.0 : (1.0 - t);
+    float disocc = smoothstep(cbFrameInterpolation.fDepthThreshold * 0.5,
+                              cbFrameInterpolation.fDepthThreshold * 2.0,
+                              depthDelta);
+
+    if (disocc > 0.05) {
+        // Neighborhood inpainting from current frame around uvCurr to avoid hard foreground halos
+        vec2 off = cbFrameInterpolation.fInvDisplaySize * 2.0;
+        vec4 n0 = textureLod(sampler2D(r_current_back_buffer, s_LinearClamp), clamp(uvCurr + vec2(-off.x, 0.0), vec2(0.001), vec2(0.999)), 0.0);
+        vec4 n1 = textureLod(sampler2D(r_current_back_buffer, s_LinearClamp), clamp(uvCurr + vec2( off.x, 0.0), vec2(0.001), vec2(0.999)), 0.0);
+        vec4 n2 = textureLod(sampler2D(r_current_back_buffer, s_LinearClamp), clamp(uvCurr + vec2(0.0, -off.y), vec2(0.001), vec2(0.999)), 0.0);
+        vec4 n3 = textureLod(sampler2D(r_current_back_buffer, s_LinearClamp), clamp(uvCurr + vec2(0.0,  off.y), vec2(0.001), vec2(0.999)), 0.0);
+        vec4 inpaintCurr = 0.2 * (colorCurr + n0 + n1 + n2 + n3);
+        colorCurr = mix(colorCurr, inpaintCurr, disocc * 0.5);
+    }
+
+    float wPrev = (1.0 - disocc) * (1.0 - t);
     float wCurr = 1.0 - wPrev;
 
     vec4 interpolatedColor = wCurr * colorCurr + wPrev * colorPrev;
