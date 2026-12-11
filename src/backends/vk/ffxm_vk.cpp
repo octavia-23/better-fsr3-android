@@ -1390,34 +1390,42 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
         }
     }
 
-    // Increment the ref count
-    ++s_BackendRefCount;
-
-    // Get an available context id
-	for(FfxmUInt32 i = 0; i < s_MaxEffectContexts; ++i)
-	{
+    // Find an available context slot before mutating refcount
+    FfxmUInt32 freeSlot = s_MaxEffectContexts;
+    for (FfxmUInt32 i = 0; i < s_MaxEffectContexts; ++i)
+    {
         if (!backendContext->pEffectContexts[i].active)
-		{
-            *effectContextId = i;
-
-            // Reset everything accordingly
-            BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[i];
-            effectContext.active = true;
-            effectContext.nextStaticResource = (i * FFXM_MAX_RESOURCE_COUNT);
-            effectContext.nextDynamicResource = getDynamicResourcesStartIndex(i);
-            effectContext.nextStaticResourceView = (i * FFXM_MAX_QUEUED_FRAMES * FFXM_MAX_RESOURCE_COUNT * 2);
-            for (FfxmUInt32 frameIndex = 0; frameIndex < FFXM_MAX_QUEUED_FRAMES; ++frameIndex)
-            {
-                effectContext.nextDynamicResourceView[frameIndex] = getDynamicResourceViewsStartIndex(i, frameIndex);
-            }
-            effectContext.dispatchStartDynamicResourceView = getDynamicResourceViewsStartIndex(i, 0);
-            effectContext.nextPipelineLayout = (i * FFXM_MAX_PASS_COUNT);
-            effectContext.frameIndex = 0;
-            effectContext.isEndOfUpscaler = false;
-            effectContext.executionSucceeded = false;
+        {
+            freeSlot = i;
             break;
         }
     }
+
+    if (freeSlot >= s_MaxEffectContexts)
+    {
+        return FFXM_ERROR_INSUFFICIENT_MEMORY;
+    }
+
+    // Increment the ref count
+    ++s_BackendRefCount;
+
+    *effectContextId = freeSlot;
+
+    // Reset everything accordingly
+    BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[freeSlot];
+    effectContext.active = true;
+    effectContext.nextStaticResource = (freeSlot * FFXM_MAX_RESOURCE_COUNT);
+    effectContext.nextDynamicResource = getDynamicResourcesStartIndex(freeSlot);
+    effectContext.nextStaticResourceView = (freeSlot * FFXM_MAX_QUEUED_FRAMES * FFXM_MAX_RESOURCE_COUNT * 2);
+    for (FfxmUInt32 frameIndex = 0; frameIndex < FFXM_MAX_QUEUED_FRAMES; ++frameIndex)
+    {
+        effectContext.nextDynamicResourceView[frameIndex] = getDynamicResourceViewsStartIndex(freeSlot, frameIndex);
+    }
+    effectContext.dispatchStartDynamicResourceView = getDynamicResourceViewsStartIndex(freeSlot, 0);
+    effectContext.nextPipelineLayout = (freeSlot * FFXM_MAX_PASS_COUNT);
+    effectContext.frameIndex = 0;
+    effectContext.isEndOfUpscaler = false;
+    effectContext.executionSucceeded = false;
 
     return FFXM_OK;
 }
@@ -1610,6 +1618,8 @@ FfxmErrorCode CreateResourceVK(
             bufferInfo.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
         if (backendContext->vkFunctionTable.vkCreateBuffer(backendContext->device, &bufferInfo, NULL, &backendResource->bufferResource) != VK_SUCCESS) {
+            --effectContext.nextStaticResource;
+            outResource->internalIndex = -1;
             return FFXM_ERROR_BACKEND_API_ERROR;
         }
 
@@ -1619,12 +1629,28 @@ FfxmErrorCode CreateResourceVK(
 
         backendContext->vkFunctionTable.vkGetBufferMemoryRequirements(backendContext->device, backendResource->bufferResource, &memRequirements);
 
+        auto rollbackBuffer = [&]() {
+            if (backendResource->bufferResource != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkDestroyBuffer(backendContext->device, backendResource->bufferResource, nullptr);
+                backendResource->bufferResource = VK_NULL_HANDLE;
+            }
+            if (backendResource->deviceMemory != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, backendResource->deviceMemory, nullptr);
+                backendResource->deviceMemory = VK_NULL_HANDLE;
+            }
+            --effectContext.nextStaticResource;
+            outResource->internalIndex = -1;
+        };
+
         // allocate the memory
         FfxmErrorCode errorCode = allocateDeviceMemory(backendContext, memRequirements, requiredMemoryProperties, backendResource);
-        if (FFXM_OK != errorCode)
+        if (FFXM_OK != errorCode) {
+            rollbackBuffer();
             return errorCode;
+        }
 
         if (backendContext->vkFunctionTable.vkBindBufferMemory(backendContext->device, backendResource->bufferResource, backendResource->deviceMemory, 0) != VK_SUCCESS) {
+            rollbackBuffer();
             return FFXM_ERROR_BACKEND_API_ERROR;
         }
 
@@ -1672,7 +1698,7 @@ FfxmErrorCode CreateResourceVK(
         imageInfo.mipLevels = backendResource->resourceDescription.mipCount;
         imageInfo.arrayLayers = (createResourceDescription->resourceDescription.type ==
                                 FFXM_RESOURCE_TYPE_TEXTURE1D || createResourceDescription->resourceDescription.type == FFXM_RESOURCE_TYPE_TEXTURE2D)
-            ? createResourceDescription->resourceDescription.depth : 1;
+            ? (createResourceDescription->resourceDescription.depth > 0 ? createResourceDescription->resourceDescription.depth : 1) : 1;
         imageInfo.format = ((resourceDesc.usage & FFXM_RESOURCE_USAGE_DEPTHTARGET) != 0) ? VK_FORMAT_D32_SFLOAT : ffxmGetVKSurfaceFormatFromSurfaceFormat(createResourceDescription->resourceDescription.format);
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1686,9 +1712,23 @@ FfxmErrorCode CreateResourceVK(
             imageInfo.format = ffxmGetVKSurfaceFormatFromSurfaceFormat(ffxmGetSurfaceFormatFromGamma(createResourceDescription->resourceDescription.format));
         }
 
+        auto rollbackImage = [&]() {
+            if (backendResource->imageResource != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkDestroyImage(backendContext->device, backendResource->imageResource, nullptr);
+                backendResource->imageResource = VK_NULL_HANDLE;
+            }
+            if (backendResource->deviceMemory != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, backendResource->deviceMemory, nullptr);
+                backendResource->deviceMemory = VK_NULL_HANDLE;
+            }
+            --effectContext.nextStaticResource;
+            outResource->internalIndex = -1;
+        };
+
         VkResult imgRes = backendContext->vkFunctionTable.vkCreateImage(backendContext->device, &imageInfo, nullptr, &backendResource->imageResource);
         if (imgRes != VK_SUCCESS) {
             FFXM_VK_LOGE("vkCreateImage failed: %d, format %d, extent %ux%u", (int)imgRes, (int)imageInfo.format, imageInfo.extent.width, imageInfo.extent.height);
+            rollbackImage();
             return FFXM_ERROR_BACKEND_API_ERROR;
         }
 
@@ -1702,12 +1742,14 @@ FfxmErrorCode CreateResourceVK(
         FfxmErrorCode errorCode = allocateDeviceMemory(backendContext, memRequirements, requiredMemoryProperties, backendResource);
         if (FFXM_OK != errorCode) {
             FFXM_VK_LOGE("allocateDeviceMemory failed: 0x%08X", (unsigned)errorCode);
+            rollbackImage();
             return errorCode;
         }
 
         VkResult bindRes = backendContext->vkFunctionTable.vkBindImageMemory(backendContext->device, backendResource->imageResource, backendResource->deviceMemory, 0);
         if (bindRes != VK_SUCCESS) {
             FFXM_VK_LOGE("vkBindImageMemory failed: %d", (int)bindRes);
+            rollbackImage();
             return FFXM_ERROR_BACKEND_API_ERROR;
         }
 
@@ -4215,8 +4257,24 @@ FFXM_API FfxmErrorCode ExecuteGpuJobsVK(FfxmInterface* backendInterface, FfxmCom
     const PFN_vkCmdWriteTimestamp writeTimestamp = backendContext->vkFunctionTable.vkCmdWriteTimestamp;
     VkCommandBuffer vkCmdBuf = reinterpret_cast<VkCommandBuffer>(commandList);
 
-    // Place the start timestamp immediately before the GPU job execution loop
-    if (isTotalProfiling && qp != VK_NULL_HANDLE && writeTimestamp != nullptr && vkCmdBuf != VK_NULL_HANDLE)
+    // Determine whether this batch is OpticalFlow/FrameInterpolation vs Upscaler
+    bool isFrameGenBatch = false;
+    for (FfxmUInt32 i = 0; i < backendContext->gpuJobCount; ++i)
+    {
+        const FfxmGpuJobDescription& job = backendContext->pGpuJobs[i];
+        if (job.jobType == FFXM_GPU_JOB_COMPUTE)
+        {
+            auto* pl = reinterpret_cast<BackendContext_VK::PipelineLayout*>(job.computeJobDescriptor.pipeline.rootSignature);
+            if (pl && (pl->effect == FFXM_EFFECT_OPTICALFLOW || pl->effect == FFXM_EFFECT_FRAMEINTERPOLATION))
+            {
+                isFrameGenBatch = true;
+                break;
+            }
+        }
+    }
+
+    // Place the start timestamp immediately before the GPU job execution loop (upscaler batch owns TOTAL_START/END)
+    if (isTotalProfiling && !isFrameGenBatch && qp != VK_NULL_HANDLE && writeTimestamp != nullptr && vkCmdBuf != VK_NULL_HANDLE)
     {
         writeTimestamp(vkCmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, baseQ + FFXM_PROFILING_QUERY_TOTAL_START);
     }
@@ -4256,8 +4314,29 @@ FFXM_API FfxmErrorCode ExecuteGpuJobsVK(FfxmInterface* backendInterface, FfxmCom
                         passEndQ   = baseQ + FFXM_PROFILING_QUERY_PASS_END(passIdx);
                     }
                 }
+                else if (pl && pl->effect == FFXM_EFFECT_OPTICALFLOW)
+                {
+                    uint32_t fgIdx = UINT32_MAX;
+                    if (pl->pass == 0) fgIdx = 0;      // OpticalFlowPrepare
+                    else if (pl->pass == 1) fgIdx = 1; // OpticalFlowSearch
+                    if (fgIdx < FFXM_PROFILING_FRAMEGEN_PASS_COUNT &&
+                        FFXM_PROFILING_QUERY_FRAMEGEN_END(fgIdx) < backendContext->profilingDesc.maxQueryCount)
+                    {
+                        passStartQ = baseQ + FFXM_PROFILING_QUERY_FRAMEGEN_START(fgIdx);
+                        passEndQ   = baseQ + FFXM_PROFILING_QUERY_FRAMEGEN_END(fgIdx);
+                    }
+                }
+                else if (pl && pl->effect == FFXM_EFFECT_FRAMEINTERPOLATION)
+                {
+                    const uint32_t fgIdx = 2; // FrameInterpolation
+                    if (FFXM_PROFILING_QUERY_FRAMEGEN_END(fgIdx) < backendContext->profilingDesc.maxQueryCount)
+                    {
+                        passStartQ = baseQ + FFXM_PROFILING_QUERY_FRAMEGEN_START(fgIdx);
+                        passEndQ   = baseQ + FFXM_PROFILING_QUERY_FRAMEGEN_END(fgIdx);
+                    }
+                }
             }
-            else if (gpuJob->jobType == FFXM_GPU_JOB_CLEAR_FLOAT)
+            else if (gpuJob->jobType == FFXM_GPU_JOB_CLEAR_FLOAT && !isFrameGenBatch)
             {
                 if (clearJobIndex < FFXM_PROFILING_CLEAR_JOB_COUNT)
                 {
@@ -4333,7 +4412,7 @@ FFXM_API FfxmErrorCode ExecuteGpuJobsVK(FfxmInterface* backendInterface, FfxmCom
     else
     {
         // Place the end timestamp after successful execution of all jobs
-        if (isTotalProfiling && qp != VK_NULL_HANDLE && writeTimestamp != nullptr && vkCmdBuf != VK_NULL_HANDLE)
+        if (isTotalProfiling && !isFrameGenBatch && qp != VK_NULL_HANDLE && writeTimestamp != nullptr && vkCmdBuf != VK_NULL_HANDLE)
         {
             writeTimestamp(vkCmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, baseQ + FFXM_PROFILING_QUERY_TOTAL_END);
         }

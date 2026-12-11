@@ -70,7 +70,7 @@ void ReprojectHistoryColor(const AccumulationPassCommonParams params, FFX_PARAME
 
     data.fHistoryColor = fReprojectedHistory.rgb;
     data.fHistoryColor *= DeltaPreExposure();
-    data.fHistoryColor *= Exposure();
+    data.fHistoryColor *= params.fExposure;
 
     data.fHistoryColor = RGBToYCoCg(data.fHistoryColor);
 

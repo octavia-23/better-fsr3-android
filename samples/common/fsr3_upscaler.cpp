@@ -197,8 +197,8 @@ bool Fsr3Upscaler::init(VkContext& ctx, VkExtent2D renderExtent, VkExtent2D disp
     renderExtent_  = renderExtent;
     displayExtent_ = displayExtent;
 
-    // 1. Scratch memory.
-    const size_t maxContexts = FFXM_FSR3UPSCALER_CONTEXT_COUNT;
+    // 1. Scratch memory: reserve slots for Fsr3Upscaler + OpticalFlow + FrameInterpolation.
+    const size_t maxContexts = FFXM_FSR3UPSCALER_CONTEXT_COUNT + 2;
     const size_t scratchSize = ffxmGetScratchMemorySizeVK(ctx.physicalDevice(), maxContexts);
     scratchBuffer_.resize(scratchSize);
     LOGI("FSR 3.1.4 scratch buffer: %zu bytes", scratchSize);
@@ -467,7 +467,8 @@ void Fsr3Upscaler::destroyFrameGen()
 }
 
 bool Fsr3Upscaler::dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
-                                    float interpolationTime, bool reset)
+                                    float interpolationTime, bool reset,
+                                    const arm::FfxmVkProfilingDescription* profilingDesc)
 {
     if (!frameGenInitialized_ || !ofContext_ || !fiContext_)
         return false;
@@ -483,6 +484,10 @@ bool Fsr3Upscaler::dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
     const FfxmResourceFlags ofFlags = frameGenFirstDispatch_ ? FFXM_RESOURCE_FLAGS_UNDEFINED : FFXM_RESOURCE_FLAGS_NONE;
     const FfxmResourceStates ofState = frameGenFirstDispatch_ ? FFXM_RESOURCE_STATE_GENERIC_READ : FFXM_RESOURCE_STATE_UNORDERED_ACCESS;
 
+    if (profilingDesc && profilingDesc->mode != FFXM_GPU_PROFILING_MODE_DISABLED) {
+        ffxmSetProfilingDescriptionVK(&interface_, profilingDesc);
+    }
+
     FfxmOpticalflowDispatchDescription ofDisp = {};
     ofDisp.commandList       = ffxmGetCommandListVK(cmd);
     ofDisp.color             = wrap(scene.output(), FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
@@ -493,8 +498,13 @@ bool Fsr3Upscaler::dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
 
     FfxmErrorCode err = ffxmOpticalflowContextDispatch(ofContext_.get(), &ofDisp);
     if (err != FFXM_OK) {
+        ffxmSetProfilingDescriptionVK(&interface_, nullptr);
         LOGE("ffxmOpticalflowContextDispatch failed: 0x%08X", (unsigned)err);
         return false;
+    }
+
+    if (profilingDesc && profilingDesc->mode != FFXM_GPU_PROFILING_MODE_DISABLED) {
+        ffxmSetProfilingDescriptionVK(&interface_, profilingDesc);
     }
 
     FfxmFrameInterpolationDispatchDescription fiDisp = {};
@@ -521,6 +531,7 @@ bool Fsr3Upscaler::dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
 
     err = ffxmFrameInterpolationContextDispatch(fiContext_.get(), &fiDisp);
     if (err != FFXM_OK) {
+        ffxmSetProfilingDescriptionVK(&interface_, nullptr);
         LOGE("ffxmFrameInterpolationContextDispatch failed: 0x%08X", (unsigned)err);
         return false;
     }

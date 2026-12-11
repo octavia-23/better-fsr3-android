@@ -139,7 +139,8 @@ public:
     bool initFrameGen(VkContext& ctx);
     void destroyFrameGen();
     bool dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
-                          float interpolationTime, bool reset);
+                          float interpolationTime, bool reset,
+                          const arm::FfxmVkProfilingDescription* profilingDesc = nullptr);
     bool isFrameGenInitialized() const { return frameGenInitialized_; }
     const RenderTarget& interpolatedOutput() const { return interpolatedOutput_; }
     const RenderTarget& opticalFlowOutput() const { return opticalFlowOutput_; }

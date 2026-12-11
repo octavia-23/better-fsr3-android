@@ -116,6 +116,7 @@ struct AccumulationPassCommonParams
     FfxFloat32      fAccumulation;
     FfxFloat32      fLumaInstabilityFactor;
     FfxFloat32      fFarthestDepthInMeters;
+    FfxFloat32      fExposure;
 
     FfxBoolean      bIsExistingSample;
     FfxBoolean      bIsNewSample;
@@ -128,11 +129,23 @@ FfxFloat32 Get4KVelocity(FfxFloat32x2 fMotionVector)
 
 struct RectificationBox
 {
+#if FFX_HALF
+    FFX_MIN16_F3        boxCenter;
+#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
+    FfxFloat32x3        boxVec;
+#else
+    FFX_MIN16_F3        boxVec;
+#endif
+    FFX_MIN16_F3        aabbMin;
+    FFX_MIN16_F3        aabbMax;
+    FFX_MIN16_F         fBoxCenterWeight;
+#else
     FfxFloat32x3        boxCenter;
     FfxFloat32x3        boxVec;
     FfxFloat32x3        aabbMin;
     FfxFloat32x3        aabbMax;
     FfxFloat32          fBoxCenterWeight;
+#endif
 };
 
 struct AccumulationPassData
@@ -144,8 +157,59 @@ struct AccumulationPassData
     FfxFloat32          fHistoryWeight;
     FfxFloat32          fLock;
     FfxFloat32          fLockContributionThisFrame;
+    FfxFloat32          fRawNewLock;
 };
 
+#if FFX_HALF
+void RectificationBoxAddInitialSample(FFX_PARAMETER_INOUT RectificationBox rectificationBox, const FFX_MIN16_F3 colorSample, const FFX_MIN16_F fSampleWeight)
+{
+    rectificationBox.aabbMin = colorSample;
+    rectificationBox.aabbMax = colorSample;
+
+    FFX_MIN16_F3 weightedSample = colorSample * fSampleWeight;
+    rectificationBox.boxCenter = weightedSample;
+#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
+    rectificationBox.boxVec = FfxFloat32x3(colorSample) * FfxFloat32x3(weightedSample);
+#else
+    rectificationBox.boxVec = colorSample * weightedSample;
+#endif
+    rectificationBox.fBoxCenterWeight = fSampleWeight;
+}
+
+void RectificationBoxAddSample(FfxBoolean bInitialSample, FFX_PARAMETER_INOUT RectificationBox rectificationBox, const FFX_MIN16_F3 colorSample, const FFX_MIN16_F fSampleWeight)
+{
+    if (bInitialSample) {
+        RectificationBoxAddInitialSample(rectificationBox, colorSample, fSampleWeight);
+    } else {
+        rectificationBox.aabbMin = ffxMin(rectificationBox.aabbMin, colorSample);
+        rectificationBox.aabbMax = ffxMax(rectificationBox.aabbMax, colorSample);
+
+        FFX_MIN16_F3 weightedSample = colorSample * fSampleWeight;
+        rectificationBox.boxCenter += weightedSample;
+#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
+        rectificationBox.boxVec += FfxFloat32x3(colorSample) * FfxFloat32x3(weightedSample);
+#else
+        rectificationBox.boxVec += colorSample * weightedSample;
+#endif
+        rectificationBox.fBoxCenterWeight += fSampleWeight;
+    }
+}
+
+void RectificationBoxComputeVarianceBoxData(FFX_PARAMETER_INOUT RectificationBox rectificationBox)
+{
+    rectificationBox.fBoxCenterWeight = (abs(rectificationBox.fBoxCenterWeight) > FFX_MIN16_F(1e-4f) ? rectificationBox.fBoxCenterWeight : FFX_MIN16_F(1.0f));
+    const FFX_MIN16_F fInvWeight = FFX_MIN16_F(1.0f) / rectificationBox.fBoxCenterWeight;
+    rectificationBox.boxCenter *= fInvWeight;
+#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
+    rectificationBox.boxVec *= FfxFloat32(fInvWeight);
+    FfxFloat32x3 boxCenter32 = FfxFloat32x3(rectificationBox.boxCenter);
+    rectificationBox.boxVec = sqrt(abs(rectificationBox.boxVec - boxCenter32 * boxCenter32));
+#else
+    rectificationBox.boxVec *= fInvWeight;
+    rectificationBox.boxVec = sqrt(abs(rectificationBox.boxVec - rectificationBox.boxCenter * rectificationBox.boxCenter));
+#endif
+}
+#else
 void RectificationBoxAddInitialSample(FFX_PARAMETER_INOUT RectificationBox rectificationBox, const FfxFloat32x3 colorSample, const FfxFloat32 fSampleWeight)
 {
     rectificationBox.aabbMin = colorSample;
@@ -175,11 +239,13 @@ void RectificationBoxAddSample(FfxBoolean bInitialSample, FFX_PARAMETER_INOUT Re
 void RectificationBoxComputeVarianceBoxData(FFX_PARAMETER_INOUT RectificationBox rectificationBox)
 {
     rectificationBox.fBoxCenterWeight = (abs(rectificationBox.fBoxCenterWeight) > FfxFloat32(FSR3UPSCALER_FP32_MIN) ? rectificationBox.fBoxCenterWeight : FfxFloat32(1.f));
-    rectificationBox.boxCenter /= rectificationBox.fBoxCenterWeight;
-    rectificationBox.boxVec /= rectificationBox.fBoxCenterWeight;
+    const FfxFloat32 fInvWeight = 1.0f / rectificationBox.fBoxCenterWeight;
+    rectificationBox.boxCenter *= fInvWeight;
+    rectificationBox.boxVec *= fInvWeight;
     FfxFloat32x3 stdDev = sqrt(abs(rectificationBox.boxVec - rectificationBox.boxCenter * rectificationBox.boxCenter));
     rectificationBox.boxVec = stdDev;
 }
+#endif
 
 FfxFloat32x3 SafeRcp3(FfxFloat32x3 v)
 {
@@ -221,6 +287,36 @@ FfxFloat32x3 RGBToYCoCg(FfxFloat32x3 fRgb)
 
     return fYCoCg;
 }
+
+#if FFX_HALF
+FFX_MIN16_F3 YCoCgToRGB(FFX_MIN16_F3 fYCoCg)
+{
+    return FFX_MIN16_F3(
+        fYCoCg.x + fYCoCg.y - fYCoCg.z,
+        fYCoCg.x + fYCoCg.z,
+        fYCoCg.x - fYCoCg.y - fYCoCg.z);
+}
+
+FFX_MIN16_F3 RGBToYCoCg(FFX_MIN16_F3 fRgb)
+{
+    const FFX_MIN16_F rPlusBQuarter = FFX_MIN16_F(0.25f) * (fRgb.r + fRgb.b);
+    const FFX_MIN16_F gHalf = FFX_MIN16_F(0.5f) * fRgb.g;
+    return FFX_MIN16_F3(
+        gHalf + rPlusBQuarter,
+        FFX_MIN16_F(0.5f) * (fRgb.r - fRgb.b),
+        gHalf - rPlusBQuarter);
+}
+
+FFX_MIN16_F3 Tonemap(FFX_MIN16_F3 fRgb)
+{
+    return fRgb / (ffxMax(ffxMax(FFX_MIN16_F(0.0f), fRgb.r), ffxMax(fRgb.g, fRgb.b)) + FFX_MIN16_F(1.0f));
+}
+
+FFX_MIN16_F3 InverseTonemap(FFX_MIN16_F3 fRgb)
+{
+    return fRgb / ffxMax(FFX_MIN16_F(1e-4f), FFX_MIN16_F(1.0f) - ffxMax(fRgb.r, ffxMax(fRgb.g, fRgb.b)));
+}
+#endif
 
 FfxFloat32 RGBToLuma(FfxFloat32x3 fLinearRgb)
 {

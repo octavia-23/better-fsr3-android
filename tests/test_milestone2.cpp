@@ -6728,7 +6728,7 @@ void TestM4GpuProfilerStatisticsAndLifecycle()
     {
         TEST_CHECK(GpuProfiler::queryCountForMode(FFXM_GPU_PROFILING_MODE_DISABLED) == 0);
         TEST_CHECK(GpuProfiler::queryCountForMode(FFXM_GPU_PROFILING_MODE_TOTAL_ONLY) == 2);
-        TEST_CHECK(GpuProfiler::queryCountForMode(FFXM_GPU_PROFILING_MODE_PER_PASS) == 24);
+        TEST_CHECK(GpuProfiler::queryCountForMode(FFXM_GPU_PROFILING_MODE_PER_PASS) == 30);
     }
 
     // 4. Incomplete timestamp query rejection & profiler hardening (Phase 5)

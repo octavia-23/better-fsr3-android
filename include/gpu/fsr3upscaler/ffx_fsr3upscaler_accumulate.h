@@ -112,7 +112,9 @@ void UpdateLockStatus(AccumulationPassCommonParams params, FFX_PARAMETER_INOUT A
     // Compute this frame lock contribution
     data.fLockContributionThisFrame = ffxSaturate(ffxSaturate(data.fLock - fLockThreshold) * (fLockMax - fLockThreshold));
 
-    const FfxFloat32 fNewLockIntensity = LoadRwNewLocks(params.iPxHrPos) * (1.0f - ffxMax(params.fShadingChange * 0, params.fReactiveMask));
+    const FfxFloat32 fRawNewLock = LoadRwNewLocks(params.iPxHrPos);
+    data.fRawNewLock = fRawNewLock;
+    const FfxFloat32 fNewLockIntensity = fRawNewLock * (1.0f - ffxMax(params.fShadingChange * 0, params.fReactiveMask));
     data.fLock = ffxMax(0.0f, ffxMin(data.fLock + fNewLockIntensity, fLockMax));
 
     // Preparing for next frame
@@ -153,6 +155,7 @@ void InitPassData(FfxInt32x2 iPxHrPos, FFX_PARAMETER_INOUT AccumulationPassCommo
 
     const FfxFloat32x2 fFarthestDepthUv = ClampUv(params.fLrUvJittered, RenderSize() / 2, GetFarthestDepthMip1ResourceDimensions());
     params.fFarthestDepthInMeters       = SampleFarthestDepthMip1(fFarthestDepthUv);
+    params.fExposure                    = Exposure();
     params.bIsNewSample                 = (params.bIsExistingSample == false || 0 == FrameIndex());
 
     const FfxFloat32x4 fDilatedReactiveMasks = SampleDilatedReactiveMasks(params.fLrUv_HwSampler);
@@ -169,6 +172,7 @@ void InitPassData(FfxInt32x2 iPxHrPos, FFX_PARAMETER_INOUT AccumulationPassCommo
     data.fUpsampledWeight               = 0.0f;
     data.fLock                          = 0.0f;
     data.fLockContributionThisFrame     = 0.0f;
+    data.fRawNewLock                    = 0.0f;
 }
 
 void Accumulate(FfxInt32x2 iPxHrPos)
@@ -191,7 +195,7 @@ void Accumulate(FfxInt32x2 iPxHrPos)
 
     Accumulate(params, data);
 
-    data.fHistoryColor /= Exposure();
+    data.fHistoryColor /= params.fExposure;
 
     data.fHistoryColor = ffxMax(data.fHistoryColor, FfxFloat32x3(0.0f, 0.0f, 0.0f));
 
@@ -201,5 +205,7 @@ void Accumulate(FfxInt32x2 iPxHrPos)
 #if FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING == 0
     StoreUpscaledOutput(iPxHrPos, data.fHistoryColor);
 #endif
-    StoreNewLocks(iPxHrPos, 0);
+    if (data.fRawNewLock > 0.0f) {
+        StoreNewLocks(iPxHrPos, 0.0f);
+    }
 }

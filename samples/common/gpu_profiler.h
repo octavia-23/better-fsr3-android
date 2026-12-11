@@ -30,6 +30,8 @@ struct FrameGpuTiming {
     double   totalMs = 0.0;
     double   passMs[FFXM_PROFILING_PASS_COUNT] = {0.0};
     double   clearMs[FFXM_PROFILING_CLEAR_JOB_COUNT] = {0.0};
+    double   framegenPassMs[FFXM_PROFILING_FRAMEGEN_PASS_COUNT] = {0.0};
+    double   framegenTotalMs = 0.0;
 };
 
 struct ProfilingStats {
@@ -215,7 +217,7 @@ public:
         case FFXM_GPU_PROFILING_MODE_TOTAL_ONLY:
             return 2;
         case FFXM_GPU_PROFILING_MODE_PER_PASS:
-            return 24; // 2 total + 14 compute pass + 8 clear jobs
+            return 30; // 2 total + 14 upscaler + 8 clear + 6 framegen passes
         default:
             return 0;
         }
@@ -348,6 +350,9 @@ public:
         std::vector<double> totalTimings;
         std::vector<double> passTimings[FFXM_PROFILING_PASS_COUNT];
         std::vector<double> clearTimings[FFXM_PROFILING_CLEAR_JOB_COUNT];
+        std::vector<double> fgPassTimings[FFXM_PROFILING_FRAMEGEN_PASS_COUNT];
+        std::vector<double> fgTotalTimings;
+        bool hasFrameGen = false;
 
         for (const auto& s : samples_) {
             if (s.valid) {
@@ -359,6 +364,11 @@ public:
                     for (uint32_t c = 0; c < FFXM_PROFILING_CLEAR_JOB_COUNT; ++c) {
                         clearTimings[c].push_back(s.clearMs[c]);
                     }
+                    for (uint32_t fg = 0; fg < FFXM_PROFILING_FRAMEGEN_PASS_COUNT; ++fg) {
+                        fgPassTimings[fg].push_back(s.framegenPassMs[fg]);
+                        if (s.framegenPassMs[fg] > 0.0) hasFrameGen = true;
+                    }
+                    fgTotalTimings.push_back(s.framegenTotalMs);
                 }
             }
         }
@@ -368,6 +378,8 @@ public:
 
         ProfilingStats passStats[FFXM_PROFILING_PASS_COUNT] = {};
         ProfilingStats clearStats[FFXM_PROFILING_CLEAR_JOB_COUNT] = {};
+        ProfilingStats fgPassStats[FFXM_PROFILING_FRAMEGEN_PASS_COUNT] = {};
+        ProfilingStats fgTotalStats = {};
         if (config_.mode == FFXM_GPU_PROFILING_MODE_PER_PASS) {
             for (uint32_t p = 0; p < FFXM_PROFILING_PASS_COUNT; ++p) {
                 passStats[p] = computeStats(passTimings[p], totalSamples, unavailableCount_);
@@ -375,16 +387,24 @@ public:
             for (uint32_t c = 0; c < FFXM_PROFILING_CLEAR_JOB_COUNT; ++c) {
                 clearStats[c] = computeStats(clearTimings[c], totalSamples, unavailableCount_);
             }
+            if (hasFrameGen) {
+                for (uint32_t fg = 0; fg < FFXM_PROFILING_FRAMEGEN_PASS_COUNT; ++fg) {
+                    fgPassStats[fg] = computeStats(fgPassTimings[fg], totalSamples, unavailableCount_);
+                }
+                fgTotalStats = computeStats(fgTotalTimings, totalSamples, unavailableCount_);
+            }
         }
 
         // 1. Log human-readable summary
-        logSummary(ctx, renderExtent, displayExtent, totalStats, passStats, clearStats);
+        logSummary(ctx, renderExtent, displayExtent, totalStats, passStats, clearStats,
+                   hasFrameGen, fgTotalStats, fgPassStats);
 
         // 2. Generate CSV string
-        std::string csvData = generateCsv(config_.mode);
+        std::string csvData = generateCsv(config_.mode, hasFrameGen);
 
         // 3. Generate JSON string
-        std::string jsonData = generateJson(ctx, renderExtent, displayExtent, totalStats, passStats, clearStats);
+        std::string jsonData = generateJson(ctx, renderExtent, displayExtent, totalStats, passStats, clearStats,
+                                            hasFrameGen, fgTotalStats, fgPassStats);
 
         // 4. Save to files
         std::string baseFilename;
@@ -567,6 +587,34 @@ private:
                 }
                 timing.clearMs[c] = cr.durationMs;
             }
+
+            double fgSum = 0.0;
+            for (uint32_t fg = 0; fg < FFXM_PROFILING_FRAMEGEN_PASS_COUNT; ++fg) {
+                const uint32_t sq = FFXM_PROFILING_QUERY_FRAMEGEN_START(fg);
+                const uint32_t eq = FFXM_PROFILING_QUERY_FRAMEGEN_END(fg);
+                if (eq >= qCount) break;
+                const bool sqAvail = (results[sq].available != 0);
+                const bool eqAvail = (results[eq].available != 0);
+                if (!sqAvail && !eqAvail) {
+                    timing.framegenPassMs[fg] = 0.0;
+                    continue;
+                }
+                FfxmGpuTimestampCalculationResult fgr = ffxmCalculateGpuTimestampDelta(
+                    results[sq].timestamp,
+                    results[eq].timestamp,
+                    validBits,
+                    period,
+                    sqAvail,
+                    eqAvail
+                );
+                if (!fgr.valid) {
+                    unavailableCount_++;
+                    return;
+                }
+                timing.framegenPassMs[fg] = fgr.durationMs;
+                fgSum += fgr.durationMs;
+            }
+            timing.framegenTotalMs = fgSum;
         }
 
         // 3. Warmup handling: only completely valid frames consume warmup quota
@@ -593,7 +641,10 @@ private:
                     VkExtent2D displayExtent,
                     const ProfilingStats& totalStats,
                     const ProfilingStats passStats[FFXM_PROFILING_PASS_COUNT],
-                    const ProfilingStats clearStats[FFXM_PROFILING_CLEAR_JOB_COUNT])
+                    const ProfilingStats clearStats[FFXM_PROFILING_CLEAR_JOB_COUNT],
+                    bool hasFrameGen = false,
+                    const ProfilingStats& fgTotalStats = {},
+                    const ProfilingStats fgPassStats[FFXM_PROFILING_FRAMEGEN_PASS_COUNT] = nullptr)
     {
         const uint32_t driverMajor = VK_API_VERSION_MAJOR(ctx.driverVersion());
         const uint32_t driverMinor = VK_API_VERSION_MINOR(ctx.driverVersion());
@@ -634,11 +685,21 @@ private:
                 LOGI("  Clear %u [%s]: Median %.3f ms | p95 %.3f ms | Mean %.3f ms",
                      c, kFfxmProfilingClearJobNames[c], clearStats[c].medianMs, clearStats[c].p95Ms, clearStats[c].meanMs);
             }
+
+            if (hasFrameGen && fgPassStats != nullptr) {
+                LOGI("--- FRAME GENERATION PASSES ---");
+                LOGI("  FrameGen Total: Median %.3f ms | p95 %.3f ms | Mean %.3f ms",
+                     fgTotalStats.medianMs, fgTotalStats.p95Ms, fgTotalStats.meanMs);
+                for (uint32_t fg = 0; fg < FFXM_PROFILING_FRAMEGEN_PASS_COUNT; ++fg) {
+                    LOGI("  FG Pass %u [%s]: Median %.3f ms | p95 %.3f ms | Mean %.3f ms",
+                         fg, kFfxmProfilingFrameGenPassNames[fg], fgPassStats[fg].medianMs, fgPassStats[fg].p95Ms, fgPassStats[fg].meanMs);
+                }
+            }
         }
         LOGI("=================================================================");
     }
 
-    std::string generateCsv(FfxmGpuProfilingMode mode) const
+    std::string generateCsv(FfxmGpuProfilingMode mode, bool hasFrameGen = false) const
     {
         std::ostringstream ss;
         ss << std::fixed << std::setprecision(4);
@@ -656,6 +717,12 @@ private:
             for (uint32_t c = 0; c < FFXM_PROFILING_CLEAR_JOB_COUNT; ++c) {
                 ss << "," << kFfxmProfilingClearJobNames[c] << "_ms";
             }
+            if (hasFrameGen) {
+                ss << ",FrameGenTotal_ms";
+                for (uint32_t fg = 0; fg < FFXM_PROFILING_FRAMEGEN_PASS_COUNT; ++fg) {
+                    ss << "," << kFfxmProfilingFrameGenPassNames[fg] << "_ms";
+                }
+            }
             ss << ",valid\n";
 
             for (const auto& s : samples_) {
@@ -665,6 +732,12 @@ private:
                 }
                 for (uint32_t c = 0; c < FFXM_PROFILING_CLEAR_JOB_COUNT; ++c) {
                     ss << "," << s.clearMs[c];
+                }
+                if (hasFrameGen) {
+                    ss << "," << s.framegenTotalMs;
+                    for (uint32_t fg = 0; fg < FFXM_PROFILING_FRAMEGEN_PASS_COUNT; ++fg) {
+                        ss << "," << s.framegenPassMs[fg];
+                    }
                 }
                 ss << "," << (s.valid ? 1 : 0) << "\n";
             }
@@ -677,7 +750,10 @@ private:
                              VkExtent2D displayExtent,
                              const ProfilingStats& totalStats,
                              const ProfilingStats passStats[FFXM_PROFILING_PASS_COUNT],
-                             const ProfilingStats clearStats[FFXM_PROFILING_CLEAR_JOB_COUNT]) const
+                             const ProfilingStats clearStats[FFXM_PROFILING_CLEAR_JOB_COUNT],
+                             bool hasFrameGen = false,
+                             const ProfilingStats& fgTotalStats = {},
+                             const ProfilingStats fgPassStats[FFXM_PROFILING_FRAMEGEN_PASS_COUNT] = nullptr) const
     {
         std::ostringstream ss;
         ss << std::fixed << std::setprecision(4);
@@ -734,7 +810,21 @@ private:
                 emitStatsJson("      ", clearStats[c]);
                 ss << "    }" << (c + 1 < FFXM_PROFILING_CLEAR_JOB_COUNT ? ",\n" : "\n");
             }
-            ss << "  }\n";
+            if (hasFrameGen && fgPassStats != nullptr) {
+                ss << "  },\n";
+                ss << "  \"framegenTotal\": {\n";
+                emitStatsJson("    ", fgTotalStats);
+                ss << "  },\n";
+                ss << "  \"framegenPasses\": {\n";
+                for (uint32_t fg = 0; fg < FFXM_PROFILING_FRAMEGEN_PASS_COUNT; ++fg) {
+                    ss << "    \"" << kFfxmProfilingFrameGenPassNames[fg] << "\": {\n";
+                    emitStatsJson("      ", fgPassStats[fg]);
+                    ss << "    }" << (fg + 1 < FFXM_PROFILING_FRAMEGEN_PASS_COUNT ? ",\n" : "\n");
+                }
+                ss << "  }\n";
+            } else {
+                ss << "  }\n";
+            }
         } else {
             ss << "\n";
         }

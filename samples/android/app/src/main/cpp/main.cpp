@@ -15,6 +15,8 @@
 #include <android_native_app_glue.h>
 
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <memory>
 
@@ -52,9 +54,20 @@ double nowSeconds()
 
 bool createSizedResources(App& app)
 {
-    app.displayExtent = app.ctx.swapchainExtent();
+    app.displayExtent = {1920u, 1080u};
+    char resProp[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.fsr3.display_res", resProp) > 0) {
+        if (strcmp(resProp, "native") == 0) {
+            app.displayExtent = app.ctx.swapchainExtent();
+        } else {
+            uint32_t w = 0, h = 0;
+            if (sscanf(resProp, "%ux%u", &w, &h) == 2 && w >= 320 && h >= 240) {
+                app.displayExtent = {w, h};
+            }
+        }
+    }
 
-    // 2x per-dimension upscaling: a 1080p panel is fed from 960x540.
+    // 2x per-dimension upscaling: a 1080p target is fed from 960x540.
     const float ratio = arm::ffxmFsr3UpscalerGetUpscaleRatioFromQualityMode(arm::FFXM_FSR3UPSCALER_QUALITY_MODE_PERFORMANCE);
     app.renderExtent  = {(uint32_t)(app.displayExtent.width / ratio),
                          (uint32_t)(app.displayExtent.height / ratio)};
@@ -285,7 +298,7 @@ void drawFrame(App& app)
     }
 
     if (app.frameGenEnabled && app.upscaler.isFrameGenInitialized() && app.frameIndex > 0) {
-        if (app.upscaler.dispatchFrameGen(cmd, app.scene, 0.5f, false)) {
+        if (app.upscaler.dispatchFrameGen(cmd, app.scene, 0.5f, false, profilingActive ? &profilingDesc : nullptr)) {
             // Slot 1: Present Interpolated Frame (t = 0.5)
             app.scene.recordBlitTarget(cmd, app.upscaler.interpolatedOutput(),
                                        app.ctx.swapchainImageView(imageIndex), app.ctx.swapchainExtent());

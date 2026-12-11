@@ -60,6 +60,7 @@ FfxmErrorCode ffxmFrameInterpolationContextCreate(
         resDesc.resourceDescription.format = FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT;
         resDesc.resourceDescription.width = contextDescription->maxDisplaySize.width;
         resDesc.resourceDescription.height = contextDescription->maxDisplaySize.height;
+        resDesc.resourceDescription.depth = 1;
         resDesc.resourceDescription.mipCount = 1;
         resDesc.resourceDescription.flags = FFXM_RESOURCE_FLAGS_ALIASABLE;
         resDesc.resourceDescription.usage = FFXM_RESOURCE_USAGE_UAV;

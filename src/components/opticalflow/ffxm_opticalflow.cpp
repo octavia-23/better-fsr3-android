@@ -62,6 +62,7 @@ FfxmErrorCode ffxmOpticalflowContextCreate(
         resDesc.resourceDescription.format = FFXM_SURFACE_FORMAT_R16G16_FLOAT;
         resDesc.resourceDescription.width = priv->quarterWidth;
         resDesc.resourceDescription.height = priv->quarterHeight;
+        resDesc.resourceDescription.depth = 1;
         resDesc.resourceDescription.mipCount = 4;
         resDesc.resourceDescription.flags = FFXM_RESOURCE_FLAGS_ALIASABLE;
         resDesc.resourceDescription.usage = FFXM_RESOURCE_USAGE_UAV;
