@@ -48,7 +48,7 @@
 
 #define FSR3UPSCALER_BIND_CB_FSR3UPSCALER                           12
 
-#define FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE 1
+#define FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE 0
 
 #include "fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
 #include "fsr3upscaler/ffx_fsr3upscaler_common.h"

@@ -1,0 +1,47 @@
+--------- beginning of main
+12-11 18:45:27.563 22450 25922 I ArmASR  : Vulkan loader reports instance version 1.4.0
+12-11 18:45:27.577 22450 25922 I ArmASR  : Using device 'Adreno (TM) 735' (Vulkan 1.3.128)
+12-11 18:45:27.577 22450 25922 I ArmASR  : GPU timestamp profiling: supported (48 valid bits, period 52.083 ns)
+12-11 18:45:27.578 22450 25922 I ArmASR  : Arm ASR / FSR 3.1.4 device gate: SPIR-V 1.4 yes | shaderFloat16 yes | 16-bit storage yes | extended formats yes | write without format yes | storage formats yes | sampled formats yes
+12-11 18:45:27.599 22450 25922 I ArmASR  : Swapchain: 2712x1220, 6 images, format 37
+12-11 18:45:27.599 22450 25922 I ArmASR  : FSR 3.1.4: Rendering at 960x540, presenting at 1920x1080 (ratio 2.00)
+12-11 18:45:27.662 22450 25922 I ArmASR  : FSR 3.1.4 scratch buffer: 8751816 bytes
+12-11 18:45:28.245 22450 25922 I ArmASR  : FSR3-ACCUMULATE pipeline created (permutation: 0x00000085, srvTextureCount: 7, useLut: true)
+12-11 18:45:28.246 22450 25922 I ArmASR  : FSR 3.1.4 shared resources allocated: dilatedDepth (960x540 R32_SFLOAT), dilatedMV (960x540 R16G16_SFLOAT), reconDepth (960x540 R32_UINT)
+12-11 18:45:28.246 22450 25922 I ArmASR  : FSR 3.1.4 context created: 960x540 -> 1920x1080, jitter phase count 32
+12-11 18:45:28.246 22450 25922 I ArmASR  : FSR 3.1.4 sample ready
+12-11 18:45:28.313 22450 25922 I ArmASR  : Swapchain: 2712x1220, 6 images, format 37
+12-11 18:45:28.313 22450 25922 I ArmASR  : FSR 3.1.4: Rendering at 960x540, presenting at 1920x1080 (ratio 2.00)
+12-11 18:45:28.377 22450 25922 I ArmASR  : FSR 3.1.4 scratch buffer: 8751816 bytes
+12-11 18:45:28.762 22450 25922 I ArmASR  : FSR3-ACCUMULATE pipeline created (permutation: 0x00000085, srvTextureCount: 7, useLut: true)
+12-11 18:45:28.763 22450 25922 I ArmASR  : FSR 3.1.4 shared resources allocated: dilatedDepth (960x540 R32_SFLOAT), dilatedMV (960x540 R16G16_SFLOAT), reconDepth (960x540 R32_UINT)
+12-11 18:45:28.763 22450 25922 I ArmASR  : FSR 3.1.4 context created: 960x540 -> 1920x1080, jitter phase count 32
+12-11 18:45:28.770 22450 25922 I ArmASR  : First FSR 3.1.4 frame dispatched successfully
+12-11 18:45:37.021 22450 25922 I ArmASR  : GPU Profiling run completed (500 frames collected)
+12-11 18:45:37.026 22450 25922 I ArmASR  : ================ FSR 3.1.4 GPU PROFILING REPORT ================
+12-11 18:45:37.026 22450 25922 I ArmASR  : Device: Adreno (TM) 735 (Vulkan 1.3.128, Driver 0.762.1)
+12-11 18:45:37.026 22450 25922 I ArmASR  : Timestamp: 52.083 ns/tick, 48 valid bits
+12-11 18:45:37.026 22450 25922 I ArmASR  : Resolution: Render 960x540 -> Display 1920x1080
+12-11 18:45:37.026 22450 25922 I ArmASR  : Mode: PER_PASS_DIAGNOSTIC (Run 1)
+12-11 18:45:37.026 22450 25922 I ArmASR  : Frames: 500 measured (200 warmup), 500 valid, 0 unavailable
+12-11 18:45:37.026 22450 25922 I ArmASR  : --- TOTAL FSR3 GPU TIME ---
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Median: 8.433 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   p95:    9.025 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   p99:    9.943 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Mean:   8.550 ms (stddev: 0.343 ms)
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Min:    8.151 ms | Max: 10.410 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  : --- INDIVIDUAL COMPUTE PASSES ---
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Pass 0 [PrepareInputs]: Median 1.116 ms | p95 1.126 ms | Mean 1.115 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Pass 1 [LumaPyramid]: Median 0.178 ms | p95 0.180 ms | Mean 0.178 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Pass 2 [ShadingChangePyramid]: Median 0.400 ms | p95 0.481 ms | Mean 0.414 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Pass 3 [ShadingChange]: Median 0.000 ms | p95 0.000 ms | Mean 0.000 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Pass 4 [PrepareReactivity]: Median 0.726 ms | p95 0.737 ms | Mean 0.733 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Pass 5 [LumaInstability]: Median 0.289 ms | p95 0.297 ms | Mean 0.282 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Pass 6 [Accumulate]: Median 5.703 ms | p95 6.183 ms | Mean 5.780 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  : --- INDIVIDUAL CLEAR OPERATIONS ---
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Clear 0 [ClearReconstructedDepth]: Median 0.022 ms | p95 0.023 ms | Mean 0.023 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Clear 1 [ClearSpdAtomicCounterInitial]: Median 0.003 ms | p95 0.003 ms | Mean 0.003 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Clear 2 [ClearSpdMips]: Median 0.017 ms | p95 0.017 ms | Mean 0.016 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  :   Clear 3 [ClearSpdAtomicCounterSecondary]: Median 0.005 ms | p95 0.006 ms | Mean 0.005 ms
+12-11 18:45:37.026 22450 25922 I ArmASR  : =================================================================
+12-11 18:45:37.034 22450 25922 I ArmASR  : GPU profiling results successfully saved to: /data/user/0/com.arm.asr.sample/files/upscale/diagnostic.csv and /data/user/0/com.arm.asr.sample/files/upscale/diagnostic.json

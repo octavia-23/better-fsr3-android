@@ -298,7 +298,7 @@ struct PairedRectificationBoxAndAccumulatedColorAndWeight
 };
 #endif // #if FFX_FSR3UPSCALER_USE_XBOX_PAIRED_16BIT_MATH_OPTIMIZATIONS
 
-#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE)
+#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE) && (FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE == 1)
 #if FFX_HALF
 shared FFX_MIN16_F4 s_AccumInputTile[10][10];
 #else
@@ -562,7 +562,7 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
     // Lanczos2 + RectificationBox in native FP16.
     const FfxInt32x2 iRenderSize = FfxInt32x2(RenderSize());
 
-#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE)
+#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE) && (FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE == 1)
     const FfxInt32x2 iWgBaseHr     = FfxInt32x2(gl_WorkGroupID.xy) * FfxInt32x2(8, 8);
     const FfxInt32x2 iSrcMinCenter = FfxInt32x2(floor((FfxFloat32x2(iWgBaseHr) + FFX_BROADCAST_FLOAT32X2(0.5f)) * DownscaleFactor()));
     const FfxInt32x2 iSrcMaxCenter = FfxInt32x2(floor((FfxFloat32x2(iWgBaseHr + FfxInt32x2(7, 7)) + FFX_BROADCAST_FLOAT32X2(0.5f)) * DownscaleFactor()));
@@ -632,7 +632,7 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
         fOnScreenY[i] = FfxFloat32(posY >= 0 && posY < iRenderSize.y);
 #endif
 
-#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE)
+#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE) && (FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE == 1)
         iCoordX[i] = bUseLdsTile ? (posX - iTileOrigin.x) : clamp(posX, 0, iRenderSize.x - 1);
         iCoordY[i] = bUseLdsTile ? (posY - iTileOrigin.y) : clamp(posY, 0, iRenderSize.y - 1);
 #else
@@ -655,16 +655,16 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
         {
 #if FFX_HALF
             const FFX_MIN16_F fOnScreenFactor = fOnScreenX[col] * fOnScreenY[row];
-#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE)
+#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE) && (FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE == 1)
             FFX_MIN16_F3 sampleColor = bUseLdsTile
                 ? s_AccumInputTile[iCoordY[row]][iCoordX[col]].rgb
                 : FFX_MIN16_F3(RGBToYCoCg(ffxMax(FfxFloat32x3(0.0f, 0.0f, 0.0f), LoadInputColor(FfxInt32x2(iCoordX[col], iCoordY[row]))) * params.fExposure));
 #else
-            FFX_MIN16_F3 sampleColor = FFX_MIN16_F3(RGBToYCoCg(ffxMax(FfxFloat32x3(0.0f, 0.0f, 0.0f), LoadInputColor(FfxInt32x2(iCoordX[col], iCoordY[row]))) * params.fExposure));
+            FFX_MIN16_F3 sampleColor = RGBToYCoCg(FFX_MIN16_F3(ffxMax(FfxFloat32x3(0.0f, 0.0f, 0.0f), LoadInputColor(FfxInt32x2(iCoordX[col], iCoordY[row])))) * FFX_MIN16_F(params.fExposure));
 #endif
 #else
             const FfxFloat32 fOnScreenFactor = fOnScreenX[col] * fOnScreenY[row];
-#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE)
+#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE) && (FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE == 1)
             FfxFloat32x3 sampleColor = bUseLdsTile
                 ? s_AccumInputTile[iCoordY[row]][iCoordX[col]].rgb
                 : RGBToYCoCg(ffxMax(FfxFloat32x3(0.0f, 0.0f, 0.0f), LoadInputColor(FfxInt32x2(iCoordX[col], iCoordY[row]))) * params.fExposure);
