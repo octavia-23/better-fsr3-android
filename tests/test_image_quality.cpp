@@ -691,7 +691,8 @@ int main()
 
     arm::FfxmFsr3UpscalerContext context = {};
     arm::FfxmFsr3UpscalerContextDescription contextDesc = {};
-    contextDesc.flags = arm::FFXM_FSR3UPSCALER_ENABLE_AUTO_EXPOSURE | arm::FFXM_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE;
+    // Inputs/outputs use VK_FORMAT_R8G8B8A8_UNORM (LDR), matching Fsr3Upscaler::initializationFlags().
+    contextDesc.flags = arm::FFXM_FSR3UPSCALER_ENABLE_AUTO_EXPOSURE;
     contextDesc.maxRenderSize = { renderW, renderH };
     contextDesc.maxUpscaleSize = { displayW, displayH };
     contextDesc.backendInterface = iface;
@@ -931,7 +932,9 @@ int main()
         dispDesc.commandList = arm::ffxmGetCommandListVK(cmdBuffer);
         dispDesc.renderSize = { renderW, renderH };
         dispDesc.upscaleSize = { displayW, displayH };
-        dispDesc.jitterOffset = { jitterX, jitterY };
+        // FSR3 defines fSrcUnjitteredPos = (iSrcInputPos + 0.5) - Jitter(); since we shaded at
+        // pixel + jitter, pass the negated jitter so reprojection and sample placement align.
+        dispDesc.jitterOffset = { -jitterX, -jitterY };
         dispDesc.motionVectorScale = { 1.0f, 1.0f }; // In render-resolution pixel units
         dispDesc.cameraNear = nearZ;
         dispDesc.cameraFar = farZ;
@@ -1057,8 +1060,10 @@ int main()
     std::cout << "======================================================================" << std::endl;
 
     // Strict Acceptance Invariants Verification:
-    HARNESS_CHECK(meanPsnrFsr >= 25.0); // Procedural scene reconstruction threshold
-    HARNESS_CHECK(meanSsimFsr >= 0.850); // Structural similarity threshold
+    HARNESS_CHECK(meanPsnrFsr >= 27.0); // Procedural scene reconstruction threshold
+    HARNESS_CHECK(meanPsnrFsr >= meanPsnrBilinear + 1.5); // Super-resolution must clearly beat bilinear
+    HARNESS_CHECK(meanSsimFsr >= 0.940); // Structural similarity threshold
+    HARNESS_CHECK(meanSsimFsr > meanSsimBilinear); // Structural similarity must beat bilinear
     HARNESS_CHECK(meanTemporalDelta < 0.10); // Bounded temporal stability
 
     // 6. Test Bit-Exact Replay Determinism
@@ -1142,7 +1147,9 @@ int main()
         dispDesc.commandList = arm::ffxmGetCommandListVK(cmdBuffer);
         dispDesc.renderSize = { renderW, renderH };
         dispDesc.upscaleSize = { displayW, displayH };
-        dispDesc.jitterOffset = { jitterX, jitterY };
+        // FSR3 defines fSrcUnjitteredPos = (iSrcInputPos + 0.5) - Jitter(); since we shaded at
+        // pixel + jitter, pass the negated jitter so reprojection and sample placement align.
+        dispDesc.jitterOffset = { -jitterX, -jitterY };
         dispDesc.motionVectorScale = { 1.0f, 1.0f };
         dispDesc.cameraNear = nearZ;
         dispDesc.cameraFar = farZ;

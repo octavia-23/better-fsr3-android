@@ -59,7 +59,8 @@ vec3 checker(vec2 p)
 void main()
 {
     vec2 pixel         = vUV * pc.renderSize;
-    vec2 jitteredPixel = pixel + pc.jitter;
+    // FSR3/FSR2 define fSrcUnjitteredPos = (pos + 0.5) - jitterOffset, so shade at pixel - jitter.
+    vec2 jitteredPixel = pixel - pc.jitter;
 
     // Unjittered ray is what the motion vectors are derived from; the jittered
     // ray is what gets shaded. This is the usual convention, and it is why
