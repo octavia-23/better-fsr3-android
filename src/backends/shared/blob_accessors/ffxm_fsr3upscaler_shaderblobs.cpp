@@ -25,6 +25,12 @@ namespace arm
     key.FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH = FFXM_CONTAINS_FLAG(options, FSR3UPSCALER_SHADER_PERMUTATION_DEPTH_INVERTED); \
     key.FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING = FFXM_CONTAINS_FLAG(options, FSR3UPSCALER_SHADER_PERMUTATION_ENABLE_SHARPENING);
 
+#define POPULATE_ACCUMULATE_PERMUTATION_KEY(options, key) \
+    POPULATE_PERMUTATION_KEY(options, key) \
+    key.FFX_FSR3UPSCALER_OPTION_SHADER_OPT_BALANCED = FFXM_CONTAINS_FLAG(options, FSR3UPSCALER_SHADER_PERMUTATION_APPLY_BALANCED_OPT); \
+    key.FFX_FSR3UPSCALER_OPTION_SHADER_OPT_PERFORMANCE = FFXM_CONTAINS_FLAG(options, FSR3UPSCALER_SHADER_PERMUTATION_APPLY_PERFORMANCE_OPT); \
+    key.FFX_FSR3UPSCALER_OPTION_SHADER_OPT_ULTRA_PERFORMANCE = FFXM_CONTAINS_FLAG(options, FSR3UPSCALER_SHADER_PERMUTATION_APPLY_ULTRA_PERFORMANCE_OPT);
+
 static FfxmShaderBlob fsr3UpscalerGetPrepareInputsPassPermutationBlobByIndex(uint32_t permutationOptions)
 {
     ffxm_fsr3upscaler_prepare_inputs_pass_PermutationKey key;
@@ -82,7 +88,7 @@ static FfxmShaderBlob fsr3UpscalerGetLumaInstabilityPassPermutationBlobByIndex(u
 static FfxmShaderBlob fsr3UpscalerGetAccumulatePassPermutationBlobByIndex(uint32_t permutationOptions)
 {
     ffxm_fsr3upscaler_accumulate_pass_PermutationKey key;
-    POPULATE_PERMUTATION_KEY(permutationOptions, key);
+    POPULATE_ACCUMULATE_PERMUTATION_KEY(permutationOptions, key);
 
     const int32_t tableIndex = g_ffxm_fsr3upscaler_accumulate_pass_IndirectionTable[key.index];
     return POPULATE_SHADER_BLOB_FFX(g_ffxm_fsr3upscaler_accumulate_pass_PermutationInfo, tableIndex);

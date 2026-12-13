@@ -7648,6 +7648,126 @@ static void TestPhase5FrameGenerationArchitecture()
     std::cout << "PASS: Phase 5 Frame Generation Architecture verified (Optical Flow, Frame Interpolation, 2:1 Pacing)." << std::endl;
 }
 
+static void TestFsr3QualityModePresets()
+{
+    std::cout << "--- Test 37: FSR 3.1.4 Quality / Balanced / Performance / Ultra Performance Presets ---" << std::endl;
+
+    // 1. Verify render resolution & ratio API for all 5 quality presets at 1080p
+    struct ExpectedPreset {
+        FfxmFsr3UpscalerQualityMode mode;
+        float ratio;
+        uint32_t expectedW;
+        uint32_t expectedH;
+    };
+    const ExpectedPreset expected[] = {
+        { FFXM_FSR3UPSCALER_QUALITY_MODE_NATIVEAA,          1.0f, 1920, 1080 },
+        { FFXM_FSR3UPSCALER_QUALITY_MODE_QUALITY,           1.5f, 1280,  720 },
+        { FFXM_FSR3UPSCALER_QUALITY_MODE_BALANCED,          1.7f, 1129,  635 },
+        { FFXM_FSR3UPSCALER_QUALITY_MODE_PERFORMANCE,       2.0f,  960,  540 },
+        { FFXM_FSR3UPSCALER_QUALITY_MODE_ULTRA_PERFORMANCE, 3.0f,  640,  360 },
+    };
+    for (const auto& p : expected) {
+        TEST_CHECK(ffxmFsr3UpscalerGetUpscaleRatioFromQualityMode(p.mode) == p.ratio);
+        uint32_t rw = 0, rh = 0;
+        TEST_CHECK(ffxmFsr3UpscalerGetRenderResolutionFromQualityMode(&rw, &rh, 1920, 1080, p.mode) == FFXM_OK);
+        TEST_CHECK(rw == p.expectedW);
+        TEST_CHECK(rh == p.expectedH);
+    }
+    uint32_t badW = 0, badH = 0;
+    TEST_CHECK(ffxmFsr3UpscalerGetRenderResolutionFromQualityMode(&badW, &badH, 1920, 1080, static_cast<FfxmFsr3UpscalerQualityMode>(99)) == FFXM_ERROR_INVALID_ENUM);
+
+    // 2. Reject out-of-range qualityMode on context creation without leaking resources
+    {
+        ResetMockState();
+        FfxmFsr3UpscalerContext ctx = {};
+        FfxmFsr3UpscalerContextDescription desc = {};
+        desc.maxRenderSize = { 960, 540 };
+        desc.maxUpscaleSize = { 1920, 1080 };
+        desc.qualityMode = static_cast<FfxmFsr3UpscalerQualityMode>(99);
+        SetupMockInterface(&desc.backendInterface);
+        TEST_CHECK(ffxmFsr3UpscalerContextCreate(&ctx, &desc) == FFXM_ERROR_INVALID_ENUM);
+        TEST_CHECK(s_BackendContextActive == false);
+        VerifyOccurrenceAwareResourceBalance();
+    }
+
+    // 3. Verify Accumulate shader permutation blobs across preset tiers
+    const uint32_t baseOpt = FSR3UPSCALER_SHADER_PERMUTATION_ALLOW_FP16 | FSR3UPSCALER_SHADER_PERMUTATION_LOW_RES_MOTION_VECTORS;
+    FfxmShaderBlob blobQuality = {}, blobBalanced = {}, blobPerf = {}, blobUltra = {};
+    TEST_CHECK(arm::ffxmGetPermutationBlobByIndex(FFXM_EFFECT_FSR3UPSCALER, FFXM_FSR3UPSCALER_PASS_ACCUMULATE,
+        baseOpt, &blobQuality) == FFXM_OK);
+    TEST_CHECK(arm::ffxmGetPermutationBlobByIndex(FFXM_EFFECT_FSR3UPSCALER, FFXM_FSR3UPSCALER_PASS_ACCUMULATE,
+        baseOpt | FSR3UPSCALER_SHADER_PERMUTATION_APPLY_BALANCED_OPT, &blobBalanced) == FFXM_OK);
+    TEST_CHECK(arm::ffxmGetPermutationBlobByIndex(FFXM_EFFECT_FSR3UPSCALER, FFXM_FSR3UPSCALER_PASS_ACCUMULATE,
+        baseOpt | FSR3UPSCALER_SHADER_PERMUTATION_APPLY_BALANCED_OPT | FSR3UPSCALER_SHADER_PERMUTATION_APPLY_PERFORMANCE_OPT, &blobPerf) == FFXM_OK);
+    TEST_CHECK(arm::ffxmGetPermutationBlobByIndex(FFXM_EFFECT_FSR3UPSCALER, FFXM_FSR3UPSCALER_PASS_ACCUMULATE,
+        baseOpt | FSR3UPSCALER_SHADER_PERMUTATION_APPLY_BALANCED_OPT | FSR3UPSCALER_SHADER_PERMUTATION_APPLY_PERFORMANCE_OPT | FSR3UPSCALER_SHADER_PERMUTATION_APPLY_ULTRA_PERFORMANCE_OPT, &blobUltra) == FFXM_OK);
+
+    TEST_CHECK(blobQuality.srvTextureCount == 7);
+    TEST_CHECK(blobBalanced.srvTextureCount == 7);
+    TEST_CHECK(blobPerf.srvTextureCount == 7);
+    TEST_CHECK(blobUltra.srvTextureCount == 6); // Ultra Performance strips r_luma_instability
+    TEST_CHECK(blobQuality.data != blobBalanced.data); // 9-tap != 5-tap cross
+    TEST_CHECK(blobBalanced.data == blobPerf.data);    // Both use 5-tap cross + LumaInstability
+    TEST_CHECK(blobUltra.data != blobPerf.data);       // Ultra omits SampleLumaInstability
+
+    // 4. Verify runtime pass scheduling across presets (Quality/Balanced/Performance run LumaInstability; Ultra skips it)
+    static int s_PColor = 201, s_PDepth = 202, s_PMv = 203, s_PDilMv = 204, s_PDilDepth = 205, s_PRecon = 206, s_POut = 207;
+    for (const auto& p : expected) {
+        ResetMockState();
+        FfxmFsr3UpscalerContext ctx = {};
+        FfxmFsr3UpscalerContextDescription desc = {};
+        desc.flags = FFXM_FSR3UPSCALER_ENABLE_DEPTH_INVERTED;
+        desc.maxRenderSize = { p.expectedW, p.expectedH };
+        desc.maxUpscaleSize = { 1920, 1080 };
+        desc.qualityMode = p.mode;
+        SetupMockInterface(&desc.backendInterface);
+        TEST_REQUIRE(ffxmFsr3UpscalerContextCreate(&ctx, &desc) == FFXM_OK);
+        FfxmFsr3UpscalerContext_Private* priv = reinterpret_cast<FfxmFsr3UpscalerContext_Private*>(&ctx);
+
+        FfxmFsr3UpscalerDispatchDescription disp = {};
+        disp.commandList = reinterpret_cast<FfxmCommandList>(static_cast<uintptr_t>(0xCAFE));
+        disp.renderSize = { p.expectedW, p.expectedH };
+        disp.upscaleSize = { 1920, 1080 };
+        disp.cameraNear = 0.1f;
+        disp.cameraFar = 200.0f;
+        disp.cameraFovAngleVertical = 1.047f;
+        disp.frameTimeDelta = 16.666f;
+        disp.viewSpaceToMetersFactor = 1.0f;
+        disp.motionVectorScale = { 1.0f, 1.0f };
+        disp.color.resource = &s_PColor;
+        disp.depth.resource = &s_PDepth;
+        disp.motionVectors.resource = &s_PMv;
+        disp.dilatedMotionVectors.resource = &s_PDilMv;
+        disp.dilatedDepth.resource = &s_PDilDepth;
+        disp.reconstructedPrevNearestDepth.resource = &s_PRecon;
+        disp.output.resource = &s_POut;
+
+        s_ScheduledGpuJobs.clear();
+        TEST_CHECK(ffxmFsr3UpscalerContextDispatch(&ctx, &disp) == FFXM_OK);
+        bool hasLumaInstabilityJob = false;
+        for (const auto& job : s_ScheduledGpuJobs) {
+            if (job.jobType == FFXM_GPU_JOB_COMPUTE &&
+                job.computeJobDescriptor.pipeline.pipeline == priv->pipelineLumaInstability.pipeline) {
+                hasLumaInstabilityJob = true;
+            }
+        }
+        if (p.mode == FFXM_FSR3UPSCALER_QUALITY_MODE_ULTRA_PERFORMANCE) {
+            TEST_CHECK(!hasLumaInstabilityJob);
+            TEST_CHECK(s_ScheduledGpuJobs.size() == 17);
+            TEST_CHECK(priv->pipelineAccumulate.srvTextureCount == 6);
+        } else {
+            TEST_CHECK(hasLumaInstabilityJob);
+            TEST_CHECK(s_ScheduledGpuJobs.size() == 18);
+            TEST_CHECK(priv->pipelineAccumulate.srvTextureCount == 7);
+        }
+
+        TEST_CHECK(ffxmFsr3UpscalerContextDestroy(&ctx) == FFXM_OK);
+        VerifyOccurrenceAwareResourceBalance();
+    }
+
+    std::cout << "PASS: FSR 3.1.4 Quality/Balanced/Performance/Ultra Performance preset wiring & invariants verified." << std::endl;
+}
+
 int main()
 {
     std::cout << "============================================================" << std::endl;
@@ -7694,6 +7814,7 @@ int main()
     TestPhase3MobileBandwidthReductionAndKernelFusion();
     TestPhase4CadenceAndSurfaceFlingerPacingStabilization();
     TestPhase5FrameGenerationArchitecture();
+    TestFsr3QualityModePresets();
 
     std::cout << "============================================================" << std::endl;
     std::cout << "Summary: " << g_TestPasses << " checks PASSED, " << g_TestFailures << " FAILED." << std::endl;

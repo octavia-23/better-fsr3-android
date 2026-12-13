@@ -466,10 +466,29 @@ void DestroyBuffer(VkDevice device, VulkanTestBuffer* buf) {
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    arm::FfxmFsr3UpscalerQualityMode requestedMode = arm::FFXM_FSR3UPSCALER_QUALITY_MODE_QUALITY;
+    const char* modeLabel = "Quality (9-tap)";
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "performance") == 0) {
+            requestedMode = arm::FFXM_FSR3UPSCALER_QUALITY_MODE_PERFORMANCE;
+            modeLabel = "Performance (5-tap cross)";
+        } else if (std::strcmp(argv[i], "balanced") == 0) {
+            requestedMode = arm::FFXM_FSR3UPSCALER_QUALITY_MODE_BALANCED;
+            modeLabel = "Balanced (5-tap cross)";
+        } else if (std::strcmp(argv[i], "ultra") == 0) {
+            requestedMode = arm::FFXM_FSR3UPSCALER_QUALITY_MODE_ULTRA_PERFORMANCE;
+            modeLabel = "UltraPerformance (5-tap cross, no LumaInstability)";
+        } else if (std::strcmp(argv[i], "native") == 0) {
+            requestedMode = arm::FFXM_FSR3UPSCALER_QUALITY_MODE_NATIVEAA;
+            modeLabel = "NativeAA (9-tap)";
+        }
+    }
+
     std::cout << "======================================================================" << std::endl;
     std::cout << "FSR 3.1.4 Automated Image Quality & Regression Harness (Phase 1)" << std::endl;
+    std::cout << "Shader Quality Preset: " << modeLabel << std::endl;
     std::cout << "======================================================================" << std::endl;
 
 #if defined(_WIN32)
@@ -696,6 +715,7 @@ int main()
     contextDesc.maxRenderSize = { renderW, renderH };
     contextDesc.maxUpscaleSize = { displayW, displayH };
     contextDesc.backendInterface = iface;
+    contextDesc.qualityMode = requestedMode;
     HARNESS_CHECK(arm::ffxmFsr3UpscalerContextCreate(&context, &contextDesc) == FFXM_OK);
 
     // 4. Create GPU Textures & Shared Resources

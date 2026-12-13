@@ -160,6 +160,7 @@ static FfxmErrorCode patchResourceBindings(FfxmPipelineState* inoutPipeline)
 }
 
 static uint32_t getPipelinePermutationFlags(
+    FfxmFsr3UpscalerQualityMode qualityMode,
     uint32_t contextFlags,
     FfxmFsr3UpscalerPass passId,
     bool fp16,
@@ -175,6 +176,15 @@ static uint32_t getPipelinePermutationFlags(
     flags |= (useLut) ? FSR3UPSCALER_SHADER_PERMUTATION_USE_LANCZOS_TYPE : 0;
     flags |= (force64) ? FSR3UPSCALER_SHADER_PERMUTATION_FORCE_WAVE64 : 0;
     flags |= (fp16 && (passId != FFXM_FSR3UPSCALER_PASS_RCAS)) ? FSR3UPSCALER_SHADER_PERMUTATION_ALLOW_FP16 : 0;
+
+    // Apply hierarchical flags for shader quality presets (mirroring Arm ASR / FSR2)
+    flags |= (qualityMode == FFXM_FSR3UPSCALER_QUALITY_MODE_BALANCED)
+        ? FSR3UPSCALER_SHADER_PERMUTATION_APPLY_BALANCED_OPT : 0;
+    flags |= (qualityMode == FFXM_FSR3UPSCALER_QUALITY_MODE_PERFORMANCE)
+        ? (FSR3UPSCALER_SHADER_PERMUTATION_APPLY_BALANCED_OPT | FSR3UPSCALER_SHADER_PERMUTATION_APPLY_PERFORMANCE_OPT) : 0;
+    flags |= (qualityMode == FFXM_FSR3UPSCALER_QUALITY_MODE_ULTRA_PERFORMANCE)
+        ? (FSR3UPSCALER_SHADER_PERMUTATION_APPLY_BALANCED_OPT | FSR3UPSCALER_SHADER_PERMUTATION_APPLY_PERFORMANCE_OPT | FSR3UPSCALER_SHADER_PERMUTATION_APPLY_ULTRA_PERFORMANCE_OPT) : 0;
+
     return flags;
 }
 
@@ -842,13 +852,15 @@ FfxmErrorCode fsr3UpscalerCreate(
         useLut = true;
     }
 
+    const FfxmShaderQuality qualityPreset = static_cast<FfxmShaderQuality>(contextDescription->qualityMode);
+
     wcscpy(pipelineDescription.name, L"FSR3-PREPARE-INPUTS");
     FfxmErrorCode pipelineErr = context->contextDescription.backendInterface.fpCreateComputePipeline(
         &context->contextDescription.backendInterface,
         FFXM_EFFECT_FSR3UPSCALER,
         FFXM_FSR3UPSCALER_PASS_PREPARE_INPUTS,
-        0,
-        getPipelinePermutationFlags(contextDescription->flags, FFXM_FSR3UPSCALER_PASS_PREPARE_INPUTS, supportedFP16, canForceWave64, useLut),
+        qualityPreset,
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_PREPARE_INPUTS, supportedFP16, canForceWave64, useLut),
         &pipelineDescription,
         context->effectContextId,
         &context->pipelinePrepareInputs);
@@ -873,8 +885,8 @@ FfxmErrorCode fsr3UpscalerCreate(
         &context->contextDescription.backendInterface,
         FFXM_EFFECT_FSR3UPSCALER,
         FFXM_FSR3UPSCALER_PASS_LUMA_PYRAMID,
-        0,
-        getPipelinePermutationFlags(contextDescription->flags, FFXM_FSR3UPSCALER_PASS_LUMA_PYRAMID, supportedFP16, canForceWave64, useLut),
+        qualityPreset,
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_LUMA_PYRAMID, supportedFP16, canForceWave64, useLut),
         &pipelineDescription,
         context->effectContextId,
         &context->pipelineLumaPyramid);
@@ -899,8 +911,8 @@ FfxmErrorCode fsr3UpscalerCreate(
         &context->contextDescription.backendInterface,
         FFXM_EFFECT_FSR3UPSCALER,
         FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE_PYRAMID,
-        0,
-        getPipelinePermutationFlags(contextDescription->flags, FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE_PYRAMID, supportedFP16, canForceWave64, useLut),
+        qualityPreset,
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE_PYRAMID, supportedFP16, canForceWave64, useLut),
         &pipelineDescription,
         context->effectContextId,
         &context->pipelineShadingChangePyramid);
@@ -925,8 +937,8 @@ FfxmErrorCode fsr3UpscalerCreate(
         &context->contextDescription.backendInterface,
         FFXM_EFFECT_FSR3UPSCALER,
         FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE,
-        0,
-        getPipelinePermutationFlags(contextDescription->flags, FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE, supportedFP16, canForceWave64, useLut),
+        qualityPreset,
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE, supportedFP16, canForceWave64, useLut),
         &pipelineDescription,
         context->effectContextId,
         &context->pipelineShadingChange);
@@ -951,8 +963,8 @@ FfxmErrorCode fsr3UpscalerCreate(
         &context->contextDescription.backendInterface,
         FFXM_EFFECT_FSR3UPSCALER,
         FFXM_FSR3UPSCALER_PASS_PREPARE_REACTIVITY,
-        0,
-        getPipelinePermutationFlags(contextDescription->flags, FFXM_FSR3UPSCALER_PASS_PREPARE_REACTIVITY, supportedFP16, canForceWave64, useLut),
+        qualityPreset,
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_PREPARE_REACTIVITY, supportedFP16, canForceWave64, useLut),
         &pipelineDescription,
         context->effectContextId,
         &context->pipelinePrepareReactivity);
@@ -977,8 +989,8 @@ FfxmErrorCode fsr3UpscalerCreate(
         &context->contextDescription.backendInterface,
         FFXM_EFFECT_FSR3UPSCALER,
         FFXM_FSR3UPSCALER_PASS_LUMA_INSTABILITY,
-        0,
-        getPipelinePermutationFlags(contextDescription->flags, FFXM_FSR3UPSCALER_PASS_LUMA_INSTABILITY, supportedFP16, canForceWave64, useLut),
+        qualityPreset,
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_LUMA_INSTABILITY, supportedFP16, canForceWave64, useLut),
         &pipelineDescription,
         context->effectContextId,
         &context->pipelineLumaInstability);
@@ -1003,8 +1015,8 @@ FfxmErrorCode fsr3UpscalerCreate(
         &context->contextDescription.backendInterface,
         FFXM_EFFECT_FSR3UPSCALER,
         FFXM_FSR3UPSCALER_PASS_ACCUMULATE,
-        0,
-        getPipelinePermutationFlags(contextDescription->flags, FFXM_FSR3UPSCALER_PASS_ACCUMULATE, supportedFP16, canForceWave64, /*useLut=*/true),
+        qualityPreset,
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_ACCUMULATE, supportedFP16, canForceWave64, /*useLut=*/true),
         &pipelineDescription,
         context->effectContextId,
         &context->pipelineAccumulate);
@@ -1024,8 +1036,9 @@ FfxmErrorCode fsr3UpscalerCreate(
     }
 
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "ArmASR", "FSR3-ACCUMULATE pipeline created (permutation: 0x%08X, srvTextureCount: %u, useLut: true)",
-        getPipelinePermutationFlags(contextDescription->flags, FFXM_FSR3UPSCALER_PASS_ACCUMULATE, supportedFP16, canForceWave64, /*useLut=*/true),
+    __android_log_print(ANDROID_LOG_INFO, "ArmASR", "FSR3-ACCUMULATE pipeline created (qualityMode: %u, permutation: 0x%08X, srvTextureCount: %u, useLut: true)",
+        static_cast<unsigned>(contextDescription->qualityMode),
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_ACCUMULATE, supportedFP16, canForceWave64, /*useLut=*/true),
         context->pipelineAccumulate.srvTextureCount);
 #endif
 
@@ -1052,6 +1065,9 @@ FFXM_API FfxmErrorCode ffxmFsr3UpscalerContextCreate(
         pContextDescription->maxRenderSize.width <= pContextDescription->maxUpscaleSize.width &&
         pContextDescription->maxRenderSize.height <= pContextDescription->maxUpscaleSize.height,
         FFXM_ERROR_INVALID_ARGUMENT);
+    FFXM_RETURN_ON_ERROR(
+        static_cast<uint32_t>(pContextDescription->qualityMode) <= FFXM_FSR3UPSCALER_QUALITY_MODE_ULTRA_PERFORMANCE,
+        FFXM_ERROR_INVALID_ENUM);
 
     // Validate that all required callbacks are provided by the backend interface
     FFXM_RETURN_ON_ERROR(pContextDescription->backendInterface.fpGetDeviceCapabilities != nullptr, FFXM_ERROR_INCOMPLETE_INTERFACE);
@@ -1632,8 +1648,9 @@ FFXM_API FfxmErrorCode ffxmFsr3UpscalerContextDispatch(
             dispatchResult = scheduleDispatch(contextPrivate, pDispatchDescription, &contextPrivate->pipelinePrepareReactivity, dispatchReactivityX, dispatchReactivityY);
         }
 
-        // Schedule LumaInstability compute pass
-        if (dispatchResult == FFXM_OK) {
+        // Schedule LumaInstability compute pass (skipped in Ultra Performance preset, matching Arm ASR)
+        if (dispatchResult == FFXM_OK &&
+            contextPrivate->contextDescription.qualityMode != FFXM_FSR3UPSCALER_QUALITY_MODE_ULTRA_PERFORMANCE) {
             const int32_t threadGroupWorkRegionDim = 8;
             const int32_t dispatchLumaInstabilityX = (pendingConstants.renderSize[0] + (threadGroupWorkRegionDim - 1)) / threadGroupWorkRegionDim;
             const int32_t dispatchLumaInstabilityY = (pendingConstants.renderSize[1] + (threadGroupWorkRegionDim - 1)) / threadGroupWorkRegionDim;

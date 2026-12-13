@@ -52,6 +52,31 @@ double nowSeconds()
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+arm::FfxmFsr3UpscalerQualityMode parseQualityMode(const char** outName)
+{
+    char qProp[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.fsr3.quality", qProp) > 0) {
+        if (strcmp(qProp, "native") == 0 || strcmp(qProp, "nativeaa") == 0) {
+            *outName = "NativeAA";
+            return arm::FFXM_FSR3UPSCALER_QUALITY_MODE_NATIVEAA;
+        }
+        if (strcmp(qProp, "quality") == 0) {
+            *outName = "Quality";
+            return arm::FFXM_FSR3UPSCALER_QUALITY_MODE_QUALITY;
+        }
+        if (strcmp(qProp, "balanced") == 0) {
+            *outName = "Balanced";
+            return arm::FFXM_FSR3UPSCALER_QUALITY_MODE_BALANCED;
+        }
+        if (strcmp(qProp, "ultra") == 0 || strcmp(qProp, "ultra_performance") == 0) {
+            *outName = "UltraPerformance";
+            return arm::FFXM_FSR3UPSCALER_QUALITY_MODE_ULTRA_PERFORMANCE;
+        }
+    }
+    *outName = "Performance";
+    return arm::FFXM_FSR3UPSCALER_QUALITY_MODE_PERFORMANCE;
+}
+
 bool createSizedResources(App& app)
 {
     app.displayExtent = {1920u, 1080u};
@@ -67,19 +92,23 @@ bool createSizedResources(App& app)
         }
     }
 
-    // 2x per-dimension upscaling: a 1080p target is fed from 960x540.
-    const float ratio = arm::ffxmFsr3UpscalerGetUpscaleRatioFromQualityMode(arm::FFXM_FSR3UPSCALER_QUALITY_MODE_PERFORMANCE);
-    app.renderExtent  = {(uint32_t)(app.displayExtent.width / ratio),
-                         (uint32_t)(app.displayExtent.height / ratio)};
-    LOGI("FSR 3.1.4: Rendering at %ux%u, presenting at %ux%u (ratio %.2f)", app.renderExtent.width,
-         app.renderExtent.height, app.displayExtent.width, app.displayExtent.height, ratio);
+    const char* qualityName = nullptr;
+    const arm::FfxmFsr3UpscalerQualityMode qualityMode = parseQualityMode(&qualityName);
+    uint32_t renderW = 0, renderH = 0;
+    if (arm::ffxmFsr3UpscalerGetRenderResolutionFromQualityMode(
+            &renderW, &renderH, app.displayExtent.width, app.displayExtent.height, qualityMode) != arm::FFXM_OK) {
+        return false;
+    }
+    const float ratio = arm::ffxmFsr3UpscalerGetUpscaleRatioFromQualityMode(qualityMode);
+    app.renderExtent  = {renderW, renderH};
+    LOGI("FSR 3.1.4 [%s]: Rendering at %ux%u, presenting at %ux%u (ratio %.2f)", qualityName,
+         app.renderExtent.width, app.renderExtent.height, app.displayExtent.width, app.displayExtent.height, ratio);
 
     if (!app.scene.init(app.ctx, app.renderExtent, app.displayExtent)) {
         LOGE("Scene initialisation failed");
         return false;
     }
-    if (!app.upscaler.init(app.ctx, app.renderExtent, app.displayExtent,
-                           arm::FFXM_FSR3UPSCALER_QUALITY_MODE_PERFORMANCE)) {
+    if (!app.upscaler.init(app.ctx, app.renderExtent, app.displayExtent, qualityMode)) {
         LOGE("FSR 3.1.4 initialisation failed");
         return false;
     }

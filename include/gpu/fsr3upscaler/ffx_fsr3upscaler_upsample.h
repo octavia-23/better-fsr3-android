@@ -25,6 +25,13 @@ void Deringing(RectificationBox clippingBox, FFX_PARAMETER_INOUT FfxFloat32x3 fC
     fColor = clamp(fColor, FfxFloat32x3(clippingBox.aabbMin), FfxFloat32x3(clippingBox.aabbMax));
 }
 
+#if FFX_HALF
+void Deringing(RectificationBox clippingBox, FFX_PARAMETER_INOUT FFX_MIN16_F3 fColor)
+{
+    fColor = clamp(fColor, clippingBox.aabbMin, clippingBox.aabbMax);
+}
+#endif
+
 #ifndef FFX_FSR3UPSCALER_OPTION_UPSAMPLE_USE_LANCZOS_TYPE
 #define FFX_FSR3UPSCALER_OPTION_UPSAMPLE_USE_LANCZOS_TYPE 2 // Approximate
 #endif
@@ -556,52 +563,276 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
     data.clippingBox.aabbMax            = FfxFloat32x3(aabbMinMaxR.y, aabbMinMaxG.y, aabbMinMaxB.y);
     data.clippingBox.fBoxCenterWeight   = FfxFloat32(boxCenterWeight);
 #else
-    // Fused Single-Pass Mobile Loop: Cooperatively preloads the workgroup's low-res
-    // neighborhood into FP16 shared memory (LDS) so 64 display threads share 36 texels
-    // at 2x upscaling (16x fewer texture loads & RGB->YCoCg conversions), then runs
-    // Lanczos2 + RectificationBox in native FP16.
-    const FfxInt32x2 iRenderSize = FfxInt32x2(RenderSize());
-
-#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE) && (FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE == 1)
-    const FfxInt32x2 iWgBaseHr     = FfxInt32x2(gl_WorkGroupID.xy) * FfxInt32x2(8, 8);
-    const FfxInt32x2 iSrcMinCenter = FfxInt32x2(floor((FfxFloat32x2(iWgBaseHr) + FFX_BROADCAST_FLOAT32X2(0.5f)) * DownscaleFactor()));
-    const FfxInt32x2 iSrcMaxCenter = FfxInt32x2(floor((FfxFloat32x2(iWgBaseHr + FfxInt32x2(7, 7)) + FFX_BROADCAST_FLOAT32X2(0.5f)) * DownscaleFactor()));
-    const FfxInt32x2 iTileOrigin   = iSrcMinCenter - FfxInt32x2(1, 1);
-    const FfxInt32x2 iTileSize     = (iSrcMaxCenter + FfxInt32x2(1, 1)) - iTileOrigin + FfxInt32x2(1, 1);
-    const FfxBoolean bUseLdsTile   = (iTileSize.x > 0 && iTileSize.y > 0 && iTileSize.x <= 10 && iTileSize.y <= 10);
-
-    if (bUseLdsTile)
-    {
-        const FfxInt32 iTileCount = iTileSize.x * iTileSize.y;
-        const FfxInt32 iLocalIdx  = FfxInt32(gl_LocalInvocationIndex);
-        for (FfxInt32 idx = iLocalIdx; idx < iTileCount; idx += 64)
-        {
-            const FfxInt32 ty = idx / iTileSize.x;
-            const FfxInt32 tx = idx - ty * iTileSize.x;
-            const FfxInt32x2 sampleCoord = clamp(iTileOrigin + FfxInt32x2(tx, ty), FfxInt32x2(0, 0), iRenderSize - FfxInt32x2(1, 1));
-            const FfxFloat32x3 fRgb = ffxMax(FfxFloat32x3(0.0f, 0.0f, 0.0f), LoadInputColor(sampleCoord)) * params.fExposure;
 #if FFX_HALF
-            const FFX_MIN16_F3 fYCoCg16 = FFX_MIN16_F3(RGBToYCoCg(fRgb));
-            s_AccumInputTile[ty][tx] = FFX_MIN16_F4(fYCoCg16, FFX_MIN16_F(0.0f));
-#else
-            s_AccumInputTile[ty][tx] = FfxFloat32x4(RGBToYCoCg(fRgb), 0.0f);
+#ifndef FFX_FSR3UPSCALER_OPTION_SHADER_OPT_BALANCED
+#define FFX_FSR3UPSCALER_OPTION_SHADER_OPT_BALANCED 0
 #endif
-        }
-        barrier();
+#ifndef FFX_FSR3UPSCALER_OPTION_SHADER_OPT_PERFORMANCE
+#define FFX_FSR3UPSCALER_OPTION_SHADER_OPT_PERFORMANCE 0
+#endif
+#ifndef FFX_FSR3UPSCALER_OPTION_SHADER_OPT_ULTRA_PERFORMANCE
+#define FFX_FSR3UPSCALER_OPTION_SHADER_OPT_ULTRA_PERFORMANCE 0
+#endif
+
+#ifndef FFX_FSR3UPSCALER_ACCUMULATE_5TAP_CROSS
+#define FFX_FSR3UPSCALER_ACCUMULATE_5TAP_CROSS (FFX_FSR3UPSCALER_OPTION_SHADER_OPT_BALANCED || FFX_FSR3UPSCALER_OPTION_SHADER_OPT_PERFORMANCE || FFX_FSR3UPSCALER_OPTION_SHADER_OPT_ULTRA_PERFORMANCE)
+#endif
+
+#if FFX_FSR3UPSCALER_ACCUMULATE_5TAP_CROSS
+    // Balanced / Performance / Ultra Performance preset: 5-tap cross (+) neighborhood instead of 3x3 (9-tap).
+    // Cuts LoadInputColor fetches, YCoCg conversions, rectification box ops, and Lanczos2 weights from 9 -> 5 per HR pixel.
+    const FfxInt32x2 iRenderSize = FfxInt32x2(RenderSize());
+    const FFX_MIN16_F fRectificationCurveBiasLog2_16 = FFX_MIN16_F(-2.3f * 1.44269504f);
+
+    const FFX_MIN16_F ox1 = FFX_MIN16_F(fBaseSampleOffset.x);
+    const FFX_MIN16_F ox0 = ox1 - FFX_MIN16_F(1.0f);
+    const FFX_MIN16_F ox2 = ox1 + FFX_MIN16_F(1.0f);
+
+    const FFX_MIN16_F oy1 = FFX_MIN16_F(fBaseSampleOffset.y);
+    const FFX_MIN16_F oy0 = oy1 - FFX_MIN16_F(1.0f);
+    const FFX_MIN16_F oy2 = oy1 + FFX_MIN16_F(1.0f);
+
+    const FFX_MIN16_F fColExp0 = exp2(fRectificationCurveBiasLog2_16 * (ox0 * ox0));
+    const FFX_MIN16_F fColExp1 = exp2(fRectificationCurveBiasLog2_16 * (ox1 * ox1));
+    const FFX_MIN16_F fColExp2 = exp2(fRectificationCurveBiasLog2_16 * (ox2 * ox2));
+
+    const FFX_MIN16_F fRowExp0 = exp2(fRectificationCurveBiasLog2_16 * (oy0 * oy0));
+    const FFX_MIN16_F fRowExp1 = exp2(fRectificationCurveBiasLog2_16 * (oy1 * oy1));
+    const FFX_MIN16_F fRowExp2 = exp2(fRectificationCurveBiasLog2_16 * (oy2 * oy2));
+
+    const FfxInt32 posX0 = iSrcInputPos.x - 1;
+    const FfxInt32 posX1 = iSrcInputPos.x;
+    const FfxInt32 posX2 = iSrcInputPos.x + 1;
+
+    const FfxInt32 posY0 = iSrcInputPos.y - 1;
+    const FfxInt32 posY1 = iSrcInputPos.y;
+    const FfxInt32 posY2 = iSrcInputPos.y + 1;
+
+    const FFX_MIN16_F fOnX0 = FFX_MIN16_F(posX0 >= 0 && posX0 < iRenderSize.x);
+    const FFX_MIN16_F fOnX1 = FFX_MIN16_F(posX1 >= 0 && posX1 < iRenderSize.x);
+    const FFX_MIN16_F fOnX2 = FFX_MIN16_F(posX2 >= 0 && posX2 < iRenderSize.x);
+
+    const FFX_MIN16_F fOnY0 = FFX_MIN16_F(posY0 >= 0 && posY0 < iRenderSize.y);
+    const FFX_MIN16_F fOnY1 = FFX_MIN16_F(posY1 >= 0 && posY1 < iRenderSize.y);
+    const FFX_MIN16_F fOnY2 = FFX_MIN16_F(posY2 >= 0 && posY2 < iRenderSize.y);
+
+    const FfxInt32 cx0 = clamp(posX0, 0, iRenderSize.x - 1);
+    const FfxInt32 cx1 = clamp(posX1, 0, iRenderSize.x - 1);
+    const FfxInt32 cx2 = clamp(posX2, 0, iRenderSize.x - 1);
+
+    const FfxInt32 cy0 = clamp(posY0, 0, iRenderSize.y - 1);
+    const FfxInt32 cy1 = clamp(posY1, 0, iRenderSize.y - 1);
+    const FfxInt32 cy2 = clamp(posY2, 0, iRenderSize.y - 1);
+
+    const FFX_MIN16_F3 zero16 = FFX_MIN16_F3(0.0f, 0.0f, 0.0f);
+    const FFX_MIN16_F fKernelBias16 = FFX_MIN16_F(fKernelBias);
+
+    // Issue all 5 cross texelFetches together so TMU pipelines them concurrently:
+    // Center, Left, Right, Top, Bottom
+    const FFX_MIN16_F3 rC = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx1, cy1)));
+    const FFX_MIN16_F3 rL = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx0, cy1)));
+    const FFX_MIN16_F3 rR = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx2, cy1)));
+    const FFX_MIN16_F3 rT = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx1, cy0)));
+    const FFX_MIN16_F3 rB = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx1, cy2)));
+
+    FFX_MIN16_F3 sC = RGBToYCoCg(ffxMax(zero16, rC) * params.fExposure);
+    FFX_MIN16_F3 sL = RGBToYCoCg(ffxMax(zero16, rL) * params.fExposure);
+    FFX_MIN16_F3 sR = RGBToYCoCg(ffxMax(zero16, rR) * params.fExposure);
+    FFX_MIN16_F3 sT = RGBToYCoCg(ffxMax(zero16, rT) * params.fExposure);
+    FFX_MIN16_F3 sB = RGBToYCoCg(ffxMax(zero16, rB) * params.fExposure);
+#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
+    if (bIsInitialSample) {
+        sC = RGBToYCoCg(Tonemap(YCoCgToRGB(sC)));
+        sL = RGBToYCoCg(Tonemap(YCoCgToRGB(sL)));
+        sR = RGBToYCoCg(Tonemap(YCoCgToRGB(sR)));
+        sT = RGBToYCoCg(Tonemap(YCoCgToRGB(sT)));
+        sB = RGBToYCoCg(Tonemap(YCoCgToRGB(sB)));
     }
 #endif
 
+    const FFX_MIN16_F onC = fOnX1 * fOnY1;
+    const FFX_MIN16_F onL = fOnX0 * fOnY1;
+    const FFX_MIN16_F onR = fOnX2 * fOnY1;
+    const FFX_MIN16_F onT = fOnX1 * fOnY0;
+    const FFX_MIN16_F onB = fOnX1 * fOnY2;
+
+    RectificationBoxAddInitialSample(data.clippingBox, sC, (fColExp1 * fRowExp1) * onC);
+    RectificationBoxAddSubsequentSample(data.clippingBox, sL, (fColExp0 * fRowExp1) * onL);
+    RectificationBoxAddSubsequentSample(data.clippingBox, sR, (fColExp2 * fRowExp1) * onR);
+    RectificationBoxAddSubsequentSample(data.clippingBox, sT, (fColExp1 * fRowExp0) * onT);
+    RectificationBoxAddSubsequentSample(data.clippingBox, sB, (fColExp1 * fRowExp2) * onB);
+
+    FFX_MIN16_F3 fUpsampledColorAcc  = zero16;
+    FFX_MIN16_F  fUpsampledWeightAcc = FFX_MIN16_F(0.0f);
+    if (!bIsInitialSample) {
+        const FFX_MIN16_F wC = onC * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox1, oy1), fKernelBias16);
+        const FFX_MIN16_F wL = onL * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox0, oy1), fKernelBias16);
+        const FFX_MIN16_F wR = onR * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox2, oy1), fKernelBias16);
+        const FFX_MIN16_F wT = onT * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox1, oy0), fKernelBias16);
+        const FFX_MIN16_F wB = onB * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox1, oy2), fKernelBias16);
+        fUpsampledColorAcc  = ((sC * wC + sL * wL) + (sR * wR + sT * wT)) + sB * wB;
+        fUpsampledWeightAcc = ((wC + wL) + (wR + wT)) + wB;
+    }
+
+    data.fUpsampledColor  = fUpsampledColorAcc;
+    data.fUpsampledWeight = fUpsampledWeightAcc;
+#else
+    // Fully unrolled, array-free, branch-free mobile Accumulate kernel:
+    // - Eliminates all 3 SPIR-V runtime OpLoopMerge loops, [3] arrays, and bFlip branches
+    //   ({-1, 0, +1} covers the exact same 3x3 texels regardless of jitter quadrant)
+    // - Batches all 9 texelFetch calls together so TMU pipelines texture loads in flight
+    // - Runs exp2 Gaussian box weights, RGBToYCoCg, Lanczos2, and Deringing in native FP16
+    const FfxInt32x2 iRenderSize = FfxInt32x2(RenderSize());
+    const FFX_MIN16_F fRectificationCurveBiasLog2_16 = FFX_MIN16_F(-2.3f * 1.44269504f);
+
+    const FFX_MIN16_F ox1 = FFX_MIN16_F(fBaseSampleOffset.x);
+    const FFX_MIN16_F ox0 = ox1 - FFX_MIN16_F(1.0f);
+    const FFX_MIN16_F ox2 = ox1 + FFX_MIN16_F(1.0f);
+
+    const FFX_MIN16_F oy1 = FFX_MIN16_F(fBaseSampleOffset.y);
+    const FFX_MIN16_F oy0 = oy1 - FFX_MIN16_F(1.0f);
+    const FFX_MIN16_F oy2 = oy1 + FFX_MIN16_F(1.0f);
+
+    const FFX_MIN16_F fColExp0 = exp2(fRectificationCurveBiasLog2_16 * (ox0 * ox0));
+    const FFX_MIN16_F fColExp1 = exp2(fRectificationCurveBiasLog2_16 * (ox1 * ox1));
+    const FFX_MIN16_F fColExp2 = exp2(fRectificationCurveBiasLog2_16 * (ox2 * ox2));
+
+    const FFX_MIN16_F fRowExp0 = exp2(fRectificationCurveBiasLog2_16 * (oy0 * oy0));
+    const FFX_MIN16_F fRowExp1 = exp2(fRectificationCurveBiasLog2_16 * (oy1 * oy1));
+    const FFX_MIN16_F fRowExp2 = exp2(fRectificationCurveBiasLog2_16 * (oy2 * oy2));
+
+    const FfxInt32 posX0 = iSrcInputPos.x - 1;
+    const FfxInt32 posX1 = iSrcInputPos.x;
+    const FfxInt32 posX2 = iSrcInputPos.x + 1;
+
+    const FfxInt32 posY0 = iSrcInputPos.y - 1;
+    const FfxInt32 posY1 = iSrcInputPos.y;
+    const FfxInt32 posY2 = iSrcInputPos.y + 1;
+
+    const FFX_MIN16_F fOnX0 = FFX_MIN16_F(posX0 >= 0 && posX0 < iRenderSize.x);
+    const FFX_MIN16_F fOnX1 = FFX_MIN16_F(posX1 >= 0 && posX1 < iRenderSize.x);
+    const FFX_MIN16_F fOnX2 = FFX_MIN16_F(posX2 >= 0 && posX2 < iRenderSize.x);
+
+    const FFX_MIN16_F fOnY0 = FFX_MIN16_F(posY0 >= 0 && posY0 < iRenderSize.y);
+    const FFX_MIN16_F fOnY1 = FFX_MIN16_F(posY1 >= 0 && posY1 < iRenderSize.y);
+    const FFX_MIN16_F fOnY2 = FFX_MIN16_F(posY2 >= 0 && posY2 < iRenderSize.y);
+
+    const FfxInt32 cx0 = clamp(posX0, 0, iRenderSize.x - 1);
+    const FfxInt32 cx1 = clamp(posX1, 0, iRenderSize.x - 1);
+    const FfxInt32 cx2 = clamp(posX2, 0, iRenderSize.x - 1);
+
+    const FfxInt32 cy0 = clamp(posY0, 0, iRenderSize.y - 1);
+    const FfxInt32 cy1 = clamp(posY1, 0, iRenderSize.y - 1);
+    const FfxInt32 cy2 = clamp(posY2, 0, iRenderSize.y - 1);
+
+    // Stream 3 rows of 3 texels so at most 3 texels (9 halfs) are live simultaneously
+    // while keeping 3 texelFetch requests batched per row and zero branches/arrays.
+    const FFX_MIN16_F3 zero16 = FFX_MIN16_F3(0.0f, 0.0f, 0.0f);
+    const FFX_MIN16_F fKernelBias16 = FFX_MIN16_F(fKernelBias);
+    FFX_MIN16_F3 fUpsampledColorAcc = zero16;
+    FFX_MIN16_F  fUpsampledWeightAcc = FFX_MIN16_F(0.0f);
+
+    // Row 0
+    {
+        const FFX_MIN16_F3 r0 = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx0, cy0)));
+        const FFX_MIN16_F3 r1 = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx1, cy0)));
+        const FFX_MIN16_F3 r2 = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx2, cy0)));
+        FFX_MIN16_F3 s0 = RGBToYCoCg(ffxMax(zero16, r0) * params.fExposure);
+        FFX_MIN16_F3 s1 = RGBToYCoCg(ffxMax(zero16, r1) * params.fExposure);
+        FFX_MIN16_F3 s2 = RGBToYCoCg(ffxMax(zero16, r2) * params.fExposure);
+#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
+        if (bIsInitialSample) {
+            s0 = RGBToYCoCg(Tonemap(YCoCgToRGB(s0)));
+            s1 = RGBToYCoCg(Tonemap(YCoCgToRGB(s1)));
+            s2 = RGBToYCoCg(Tonemap(YCoCgToRGB(s2)));
+        }
+#endif
+        const FFX_MIN16_F on0 = fOnX0 * fOnY0;
+        const FFX_MIN16_F on1 = fOnX1 * fOnY0;
+        const FFX_MIN16_F on2 = fOnX2 * fOnY0;
+        RectificationBoxAddInitialSample(data.clippingBox, s0, (fColExp0 * fRowExp0) * on0);
+        RectificationBoxAddSubsequentSample(data.clippingBox, s1, (fColExp1 * fRowExp0) * on1);
+        RectificationBoxAddSubsequentSample(data.clippingBox, s2, (fColExp2 * fRowExp0) * on2);
+        if (!bIsInitialSample) {
+            const FFX_MIN16_F w0 = on0 * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox0, oy0), fKernelBias16);
+            const FFX_MIN16_F w1 = on1 * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox1, oy0), fKernelBias16);
+            const FFX_MIN16_F w2 = on2 * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox2, oy0), fKernelBias16);
+            fUpsampledColorAcc  = s0 * w0 + s1 * w1 + s2 * w2;
+            fUpsampledWeightAcc = (w0 + w1) + w2;
+        }
+    }
+
+    // Row 1
+    {
+        const FFX_MIN16_F3 r0 = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx0, cy1)));
+        const FFX_MIN16_F3 r1 = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx1, cy1)));
+        const FFX_MIN16_F3 r2 = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx2, cy1)));
+        FFX_MIN16_F3 s0 = RGBToYCoCg(ffxMax(zero16, r0) * params.fExposure);
+        FFX_MIN16_F3 s1 = RGBToYCoCg(ffxMax(zero16, r1) * params.fExposure);
+        FFX_MIN16_F3 s2 = RGBToYCoCg(ffxMax(zero16, r2) * params.fExposure);
+#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
+        if (bIsInitialSample) {
+            s0 = RGBToYCoCg(Tonemap(YCoCgToRGB(s0)));
+            s1 = RGBToYCoCg(Tonemap(YCoCgToRGB(s1)));
+            s2 = RGBToYCoCg(Tonemap(YCoCgToRGB(s2)));
+        }
+#endif
+        const FFX_MIN16_F on0 = fOnX0 * fOnY1;
+        const FFX_MIN16_F on1 = fOnX1 * fOnY1;
+        const FFX_MIN16_F on2 = fOnX2 * fOnY1;
+        RectificationBoxAddSubsequentSample(data.clippingBox, s0, (fColExp0 * fRowExp1) * on0);
+        RectificationBoxAddSubsequentSample(data.clippingBox, s1, (fColExp1 * fRowExp1) * on1);
+        RectificationBoxAddSubsequentSample(data.clippingBox, s2, (fColExp2 * fRowExp1) * on2);
+        if (!bIsInitialSample) {
+            const FFX_MIN16_F w0 = on0 * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox0, oy1), fKernelBias16);
+            const FFX_MIN16_F w1 = on1 * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox1, oy1), fKernelBias16);
+            const FFX_MIN16_F w2 = on2 * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox2, oy1), fKernelBias16);
+            fUpsampledColorAcc  += s0 * w0 + s1 * w1 + s2 * w2;
+            fUpsampledWeightAcc += (w0 + w1) + w2;
+        }
+    }
+
+    // Row 2
+    {
+        const FFX_MIN16_F3 r0 = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx0, cy2)));
+        const FFX_MIN16_F3 r1 = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx1, cy2)));
+        const FFX_MIN16_F3 r2 = FFX_MIN16_F3(LoadInputColor(FfxInt32x2(cx2, cy2)));
+        FFX_MIN16_F3 s0 = RGBToYCoCg(ffxMax(zero16, r0) * params.fExposure);
+        FFX_MIN16_F3 s1 = RGBToYCoCg(ffxMax(zero16, r1) * params.fExposure);
+        FFX_MIN16_F3 s2 = RGBToYCoCg(ffxMax(zero16, r2) * params.fExposure);
+#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
+        if (bIsInitialSample) {
+            s0 = RGBToYCoCg(Tonemap(YCoCgToRGB(s0)));
+            s1 = RGBToYCoCg(Tonemap(YCoCgToRGB(s1)));
+            s2 = RGBToYCoCg(Tonemap(YCoCgToRGB(s2)));
+        }
+#endif
+        const FFX_MIN16_F on0 = fOnX0 * fOnY2;
+        const FFX_MIN16_F on1 = fOnX1 * fOnY2;
+        const FFX_MIN16_F on2 = fOnX2 * fOnY2;
+        RectificationBoxAddSubsequentSample(data.clippingBox, s0, (fColExp0 * fRowExp2) * on0);
+        RectificationBoxAddSubsequentSample(data.clippingBox, s1, (fColExp1 * fRowExp2) * on1);
+        RectificationBoxAddSubsequentSample(data.clippingBox, s2, (fColExp2 * fRowExp2) * on2);
+        if (!bIsInitialSample) {
+            const FFX_MIN16_F w0 = on0 * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox0, oy2), fKernelBias16);
+            const FFX_MIN16_F w1 = on1 * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox1, oy2), fKernelBias16);
+            const FFX_MIN16_F w2 = on2 * GetUpsampleLanczosWeight(FFX_MIN16_F2(ox2, oy2), fKernelBias16);
+            fUpsampledColorAcc  += s0 * w0 + s1 * w1 + s2 * w2;
+            fUpsampledWeightAcc += (w0 + w1) + w2;
+        }
+    }
+
+    data.fUpsampledColor  = fUpsampledColorAcc;
+    data.fUpsampledWeight = fUpsampledWeightAcc;
+#endif // FFX_FSR3UPSCALER_ACCUMULATE_5TAP_CROSS
+#else
+    const FfxInt32x2 iRenderSize = FfxInt32x2(RenderSize());
     const FfxFloat32 fRectificationCurveBiasLog2 = -2.3f * 1.44269504f;
 
     // Precompute separable 1D coordinates, bounds flags, and Gaussian box weights outside the 3x3 loop
     FfxFloat32 fSampleOffsetX[3], fSampleOffsetY[3];
-#if FFX_HALF
-    FFX_MIN16_F fColExp[3], fRowExp[3];
-    FFX_MIN16_F fOnScreenX[3], fOnScreenY[3];
-#else
-    FfxFloat32  fColExp[3], fRowExp[3];
-    FfxFloat32  fOnScreenX[3], fOnScreenY[3];
-#endif
+    FfxFloat32 fColExp[3], fRowExp[3];
+    FfxFloat32 fOnScreenX[3], fOnScreenY[3];
     FfxInt32   iCoordX[3], iCoordY[3];
 
     FFX_UNROLL
@@ -613,39 +844,18 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
         fSampleOffsetX[i] = fBaseSampleOffset.x + fOffsetTL.x + FfxFloat32(colIdx);
         fSampleOffsetY[i] = fBaseSampleOffset.y + fOffsetTL.y + FfxFloat32(rowIdx);
 
-#if FFX_HALF
-        fColExp[i] = FFX_MIN16_F(exp2(fRectificationCurveBiasLog2 * (fSampleOffsetX[i] * fSampleOffsetX[i])));
-        fRowExp[i] = FFX_MIN16_F(exp2(fRectificationCurveBiasLog2 * (fSampleOffsetY[i] * fSampleOffsetY[i])));
-#else
         fColExp[i] = exp2(fRectificationCurveBiasLog2 * (fSampleOffsetX[i] * fSampleOffsetX[i]));
         fRowExp[i] = exp2(fRectificationCurveBiasLog2 * (fSampleOffsetY[i] * fSampleOffsetY[i]));
-#endif
 
         const FfxInt32 posX = iSrcInputPos.x + offsetTL.x + colIdx;
         const FfxInt32 posY = iSrcInputPos.y + offsetTL.y + rowIdx;
 
-#if FFX_HALF
-        fOnScreenX[i] = FFX_MIN16_F(posX >= 0 && posX < iRenderSize.x);
-        fOnScreenY[i] = FFX_MIN16_F(posY >= 0 && posY < iRenderSize.y);
-#else
         fOnScreenX[i] = FfxFloat32(posX >= 0 && posX < iRenderSize.x);
         fOnScreenY[i] = FfxFloat32(posY >= 0 && posY < iRenderSize.y);
-#endif
 
-#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE) && (FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE == 1)
-        iCoordX[i] = bUseLdsTile ? (posX - iTileOrigin.x) : clamp(posX, 0, iRenderSize.x - 1);
-        iCoordY[i] = bUseLdsTile ? (posY - iTileOrigin.y) : clamp(posY, 0, iRenderSize.y - 1);
-#else
         iCoordX[i] = clamp(posX, 0, iRenderSize.x - 1);
         iCoordY[i] = clamp(posY, 0, iRenderSize.y - 1);
-#endif
     }
-
-#if FFX_HALF
-    const FFX_MIN16_F fKernelBias16 = FFX_MIN16_F(fKernelBias);
-    FFX_MIN16_F3 fUpsampledColor16  = FFX_MIN16_F3(0.0f, 0.0f, 0.0f);
-    FFX_MIN16_F  fUpsampledWeight16 = FFX_MIN16_F(0.0f);
-#endif
 
     FFX_UNROLL
     for (FfxInt32 row = 0; row < 3; row++)
@@ -653,25 +863,8 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
         FFX_UNROLL
         for (FfxInt32 col = 0; col < 3; col++)
         {
-#if FFX_HALF
-            const FFX_MIN16_F fOnScreenFactor = fOnScreenX[col] * fOnScreenY[row];
-#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE) && (FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE == 1)
-            FFX_MIN16_F3 sampleColor = bUseLdsTile
-                ? s_AccumInputTile[iCoordY[row]][iCoordX[col]].rgb
-                : FFX_MIN16_F3(RGBToYCoCg(ffxMax(FfxFloat32x3(0.0f, 0.0f, 0.0f), LoadInputColor(FfxInt32x2(iCoordX[col], iCoordY[row]))) * params.fExposure));
-#else
-            FFX_MIN16_F3 sampleColor = RGBToYCoCg(FFX_MIN16_F3(ffxMax(FfxFloat32x3(0.0f, 0.0f, 0.0f), LoadInputColor(FfxInt32x2(iCoordX[col], iCoordY[row])))) * FFX_MIN16_F(params.fExposure));
-#endif
-#else
             const FfxFloat32 fOnScreenFactor = fOnScreenX[col] * fOnScreenY[row];
-#if defined(FFX_GLSL) && defined(FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE) && (FFX_FSR3UPSCALER_ACCUMULATE_USE_LDS_TILE == 1)
-            FfxFloat32x3 sampleColor = bUseLdsTile
-                ? s_AccumInputTile[iCoordY[row]][iCoordX[col]].rgb
-                : RGBToYCoCg(ffxMax(FfxFloat32x3(0.0f, 0.0f, 0.0f), LoadInputColor(FfxInt32x2(iCoordX[col], iCoordY[row]))) * params.fExposure);
-#else
             FfxFloat32x3 sampleColor = RGBToYCoCg(ffxMax(FfxFloat32x3(0.0f, 0.0f, 0.0f), LoadInputColor(FfxInt32x2(iCoordX[col], iCoordY[row]))) * params.fExposure);
-#endif
-#endif
 
 #if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
             if (bIsInitialSample)
@@ -683,41 +876,45 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
 
             if (!bIsInitialSample)
             {
-#if FFX_HALF
-                const FFX_MIN16_F2 fSrcSampleOffset16 = FFX_MIN16_F2(fSampleOffsetX[col], fSampleOffsetY[row]);
-                const FFX_MIN16_F  fSampleWeight16 = fOnScreenFactor * GetUpsampleLanczosWeight(fSrcSampleOffset16, fKernelBias16);
-                fUpsampledColor16  += sampleColor * fSampleWeight16;
-                fUpsampledWeight16 += fSampleWeight16;
-#else
                 const FfxFloat32x2 fSrcSampleOffset = FfxFloat32x2(fSampleOffsetX[col], fSampleOffsetY[row]);
                 const FfxFloat32 fSampleWeight = fOnScreenFactor * FfxFloat32(GetUpsampleLanczosWeight(fSrcSampleOffset, fKernelBias));
                 data.fUpsampledColor += sampleColor * fSampleWeight;
                 data.fUpsampledWeight += fSampleWeight;
-#endif
             }
 
             // Update rectification box using precomputed separable Gaussian weights
-#if FFX_HALF
-            const FFX_MIN16_F fBoxSampleWeight = (fColExp[col] * fRowExp[row]) * fOnScreenFactor;
-#else
             const FfxFloat32 fBoxSampleWeight = (fColExp[col] * fRowExp[row]) * fOnScreenFactor;
-#endif
             const FfxBoolean bInitialSample   = (row == 0) && (col == 0);
             RectificationBoxAddSample(bInitialSample, data.clippingBox, sampleColor, fBoxSampleWeight);
         }
     }
-
-#if FFX_HALF
-    if (!bIsInitialSample)
-    {
-        data.fUpsampledColor  = FfxFloat32x3(fUpsampledColor16);
-        data.fUpsampledWeight = FfxFloat32(fUpsampledWeight16);
-    }
-#endif
+#endif // #if FFX_HALF
 #endif // #if FFX_FSR3UPSCALER_USE_XBOX_PAIRED_16BIT_MATH_OPTIMIZATIONS
 
     RectificationBoxComputeVarianceBoxData(data.clippingBox);
 
+#if FFX_HALF
+    data.fUpsampledWeight *= FFX_MIN16_F(data.fUpsampledWeight > FFX_MIN16_F(FSR3UPSCALER_EPSILON));
+
+    if (data.fUpsampledWeight > FFX_MIN16_F(FSR3UPSCALER_EPSILON)) {
+        // Normalize for deringing using reciprocal multiplication (1 rcp + 3 FMAs)
+        data.fUpsampledColor *= (FFX_MIN16_F(1.0f) / data.fUpsampledWeight);
+        data.fUpsampledWeight *= FFX_MIN16_F(fAverageLanczosWeightPerFrame);
+
+        Deringing(data.clippingBox, data.fUpsampledColor);
+    }
+
+    // Initial samples using tonemapped upsampling
+    if (bIsInitialSample) {
+#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
+        data.fUpsampledColor  = RGBToYCoCg(InverseTonemap(YCoCgToRGB(data.clippingBox.boxCenter)));
+#else
+        data.fUpsampledColor  = data.clippingBox.boxCenter;
+#endif
+        data.fUpsampledWeight = FFX_MIN16_F(1.0f);
+        data.fHistoryWeight   = FFX_MIN16_F(0.0f);
+    }
+#else
     data.fUpsampledWeight *= FfxFloat32(data.fUpsampledWeight > FSR3UPSCALER_EPSILON);
 
     if (data.fUpsampledWeight > FSR3UPSCALER_EPSILON) {
@@ -738,4 +935,5 @@ void ComputeUpsampledColorAndWeight(const AccumulationPassCommonParams params, F
         data.fUpsampledWeight = 1.0f;
         data.fHistoryWeight   = 0.0f;
     }
+#endif
 }

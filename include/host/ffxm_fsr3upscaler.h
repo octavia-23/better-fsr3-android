@@ -193,6 +193,7 @@ typedef struct FfxmFsr3UpscalerContextDescription {
     FfxmDimensions2D            maxUpscaleSize;                     ///< The size of the presentation resolution targeted by the upscaling process.
     FfxmFsr3UpscalerMessage     fpMessage;                          ///< A pointer to a function that can receive messages from the runtime.
     FfxmInterface               backendInterface;                   ///< A set of pointers to the backend implementation for FidelityFX SDK.
+    FfxmFsr3UpscalerQualityMode qualityMode;                        ///< Shader quality preset (<c><i>NATIVEAA</i></c>/<c><i>QUALITY</i></c>: 9-tap, <c><i>BALANCED</i></c>/<c><i>PERFORMANCE</i></c>: 5-tap cross, <c><i>ULTRA_PERFORMANCE</i></c>: 5-tap cross + skip luma instability). Zero-initialized defaults to <c><i>NATIVEAA</i></c>.
 } FfxmFsr3UpscalerContextDescription;
 
 /// A structure encapsulating the parameters for dispatching the various passes

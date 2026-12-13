@@ -191,7 +191,6 @@ void Fsr3Upscaler::destroySharedResources(VkContext& ctx)
 bool Fsr3Upscaler::init(VkContext& ctx, VkExtent2D renderExtent, VkExtent2D displayExtent,
                         FfxmFsr3UpscalerQualityMode quality)
 {
-    (void)quality;
     device_        = ctx.device();
     pVkCtx_        = &ctx;
     renderExtent_  = renderExtent;
@@ -225,6 +224,7 @@ bool Fsr3Upscaler::init(VkContext& ctx, VkExtent2D renderExtent, VkExtent2D disp
     contextDesc.maxUpscaleSize   = {displayExtent.width, displayExtent.height};
     contextDesc.backendInterface = interface_;
     contextDesc.fpMessage        = messageCallback;
+    contextDesc.qualityMode      = quality;
 
     context_ = std::make_unique<arm::FfxmFsr3UpscalerContext>();
     memset(context_.get(), 0, sizeof(arm::FfxmFsr3UpscalerContext));

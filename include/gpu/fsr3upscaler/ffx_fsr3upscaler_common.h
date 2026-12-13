@@ -109,6 +109,17 @@ struct AccumulationPassCommonParams
     FfxFloat32x2    fLrUv_HwSampler;
     FfxFloat32x2    fMotionVector;
     FfxFloat32x2    fReprojectedHrUv;
+#if FFX_HALF
+    FFX_MIN16_F     f4KVelocity;
+    FFX_MIN16_F     fDisocclusion;
+    FFX_MIN16_F     fReactiveMask;
+    FFX_MIN16_F     fShadingChange;
+    FFX_MIN16_F     fAccumulation;
+    FFX_MIN16_F     fLumaInstabilityFactor;
+    FFX_MIN16_F     fFarthestDepthInMeters;
+    FFX_MIN16_F     fExposure;
+    FfxFloat32      fInvExposure;
+#else
     FfxFloat32      f4KVelocity;
     FfxFloat32      fDisocclusion;
     FfxFloat32      fReactiveMask;
@@ -117,6 +128,7 @@ struct AccumulationPassCommonParams
     FfxFloat32      fLumaInstabilityFactor;
     FfxFloat32      fFarthestDepthInMeters;
     FfxFloat32      fExposure;
+#endif
 
     FfxBoolean      bIsExistingSample;
     FfxBoolean      bIsNewSample;
@@ -151,6 +163,15 @@ struct RectificationBox
 struct AccumulationPassData
 {
     RectificationBox    clippingBox;
+#if FFX_HALF
+    FFX_MIN16_F3        fUpsampledColor;
+    FFX_MIN16_F         fUpsampledWeight;
+    FFX_MIN16_F3        fHistoryColor;
+    FFX_MIN16_F         fHistoryWeight;
+    FFX_MIN16_F         fLock;
+    FFX_MIN16_F         fLockContributionThisFrame;
+    FFX_MIN16_F         fRawNewLock;
+#else
     FfxFloat32x3        fUpsampledColor;
     FfxFloat32          fUpsampledWeight;
     FfxFloat32x3        fHistoryColor;
@@ -158,6 +179,7 @@ struct AccumulationPassData
     FfxFloat32          fLock;
     FfxFloat32          fLockContributionThisFrame;
     FfxFloat32          fRawNewLock;
+#endif
 };
 
 #if FFX_HALF
@@ -176,22 +198,27 @@ void RectificationBoxAddInitialSample(FFX_PARAMETER_INOUT RectificationBox recti
     rectificationBox.fBoxCenterWeight = fSampleWeight;
 }
 
+void RectificationBoxAddSubsequentSample(FFX_PARAMETER_INOUT RectificationBox rectificationBox, const FFX_MIN16_F3 colorSample, const FFX_MIN16_F fSampleWeight)
+{
+    rectificationBox.aabbMin = ffxMin(rectificationBox.aabbMin, colorSample);
+    rectificationBox.aabbMax = ffxMax(rectificationBox.aabbMax, colorSample);
+
+    FFX_MIN16_F3 weightedSample = colorSample * fSampleWeight;
+    rectificationBox.boxCenter += weightedSample;
+#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
+    rectificationBox.boxVec += FfxFloat32x3(colorSample) * FfxFloat32x3(weightedSample);
+#else
+    rectificationBox.boxVec += colorSample * weightedSample;
+#endif
+    rectificationBox.fBoxCenterWeight += fSampleWeight;
+}
+
 void RectificationBoxAddSample(FfxBoolean bInitialSample, FFX_PARAMETER_INOUT RectificationBox rectificationBox, const FFX_MIN16_F3 colorSample, const FFX_MIN16_F fSampleWeight)
 {
     if (bInitialSample) {
         RectificationBoxAddInitialSample(rectificationBox, colorSample, fSampleWeight);
     } else {
-        rectificationBox.aabbMin = ffxMin(rectificationBox.aabbMin, colorSample);
-        rectificationBox.aabbMax = ffxMax(rectificationBox.aabbMax, colorSample);
-
-        FFX_MIN16_F3 weightedSample = colorSample * fSampleWeight;
-        rectificationBox.boxCenter += weightedSample;
-#if FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT
-        rectificationBox.boxVec += FfxFloat32x3(colorSample) * FfxFloat32x3(weightedSample);
-#else
-        rectificationBox.boxVec += colorSample * weightedSample;
-#endif
-        rectificationBox.fBoxCenterWeight += fSampleWeight;
+        RectificationBoxAddSubsequentSample(rectificationBox, colorSample, fSampleWeight);
     }
 }
 

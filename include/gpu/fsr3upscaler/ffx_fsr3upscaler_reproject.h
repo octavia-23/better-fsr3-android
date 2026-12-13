@@ -66,6 +66,13 @@ void ReprojectHistoryColor(const AccumulationPassCommonParams params, FFX_PARAME
     // Mobile optimization: use 1-tap hardware bilinear filtering instead of 12-16 tap software bicubic
     // Lanczos sampling on the full-resolution RGBA16F history buffer, cutting history bandwidth ~12x.
     const FfxFloat32x2 fClampedReprojUv = ClampUv(params.fReprojectedHrUv, PreviousFrameUpscaleSize(), MaxUpscaleSize());
+#if FFX_HALF
+    const FFX_MIN16_F4 fReprojectedHistory = FFX_MIN16_F4(SampleHistory(fClampedReprojUv));
+
+    data.fHistoryColor = RGBToYCoCg(fReprojectedHistory.rgb * FFX_MIN16_F(DeltaPreExposure()) * params.fExposure);
+
+    data.fLock = fReprojectedHistory.w;
+#else
     const FfxFloat32x4 fReprojectedHistory = SampleHistory(fClampedReprojUv);
 
     data.fHistoryColor = fReprojectedHistory.rgb;
@@ -75,4 +82,5 @@ void ReprojectHistoryColor(const AccumulationPassCommonParams params, FFX_PARAME
     data.fHistoryColor = RGBToYCoCg(data.fHistoryColor);
 
     data.fLock = fReprojectedHistory.w;
+#endif
 }

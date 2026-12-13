@@ -1,0 +1,170 @@
+{
+  "device": {
+    "name": "Adreno (TM) 735",
+    "driverVersion": 2150604801,
+    "apiVersion": 4206720,
+    "timestampValidBits": 48,
+    "timestampPeriodNs": 52.0833
+  },
+  "workload": {
+    "effect": "FSR 3.1.4",
+    "mode": "per_pass_diagnostic",
+    "runIndex": 1,
+    "renderExtent": {"width": 960, "height": 540},
+    "displayExtent": {"width": 1920, "height": 1080},
+    "warmupFrames": 200,
+    "targetMeasuredFrames": 500,
+    "validFrames": 500,
+    "unavailableFrames": 0
+  },
+  "total": {
+    "median_ms": 9.4309,
+    "p95_ms": 9.5592,
+    "p99_ms": 11.2273,
+    "mean_ms": 9.4600,
+    "min_ms": 8.9136,
+    "max_ms": 11.3179,
+    "stddev_ms": 0.3039
+  },
+  "passes": {
+    "PrepareInputs": {
+      "median_ms": 1.4103,
+      "p95_ms": 1.4172,
+      "p99_ms": 1.4195,
+      "mean_ms": 1.4062,
+      "min_ms": 1.3218,
+      "max_ms": 2.0287,
+      "stddev_ms": 0.0335
+    },
+    "LumaPyramid": {
+      "median_ms": 0.2255,
+      "p95_ms": 0.2272,
+      "p99_ms": 0.2319,
+      "mean_ms": 0.2254,
+      "min_ms": 0.2181,
+      "max_ms": 0.2376,
+      "stddev_ms": 0.0020
+    },
+    "ShadingChangePyramid": {
+      "median_ms": 0.5296,
+      "p95_ms": 0.6073,
+      "p99_ms": 0.6211,
+      "mean_ms": 0.5262,
+      "min_ms": 0.4383,
+      "max_ms": 0.6828,
+      "stddev_ms": 0.0507
+    },
+    "ShadingChange": {
+      "median_ms": 0.0000,
+      "p95_ms": 0.0000,
+      "p99_ms": 0.0000,
+      "mean_ms": 0.0000,
+      "min_ms": 0.0000,
+      "max_ms": 0.0000,
+      "stddev_ms": 0.0000
+    },
+    "PrepareReactivity": {
+      "median_ms": 0.9204,
+      "p95_ms": 0.9291,
+      "p99_ms": 0.9336,
+      "mean_ms": 0.9206,
+      "min_ms": 0.8854,
+      "max_ms": 1.5617,
+      "stddev_ms": 0.0300
+    },
+    "LumaInstability": {
+      "median_ms": 0.3557,
+      "p95_ms": 0.3645,
+      "p99_ms": 0.3698,
+      "mean_ms": 0.3574,
+      "min_ms": 0.3159,
+      "max_ms": 2.1365,
+      "stddev_ms": 0.0802
+    },
+    "Accumulate": {
+      "median_ms": 5.9392,
+      "p95_ms": 6.0009,
+      "p99_ms": 7.6793,
+      "mean_ms": 5.9607,
+      "min_ms": 5.5424,
+      "max_ms": 7.7432,
+      "stddev_ms": 0.2698
+    }
+  },
+  "clears": {
+    "ClearReconstructedDepth": {
+      "median_ms": 0.0287,
+      "p95_ms": 0.0292,
+      "p99_ms": 0.0330,
+      "mean_ms": 0.0287,
+      "min_ms": 0.0277,
+      "max_ms": 0.0362,
+      "stddev_ms": 0.0008
+    },
+    "ClearSpdAtomicCounterInitial": {
+      "median_ms": 0.0036,
+      "p95_ms": 0.0041,
+      "p99_ms": 0.0043,
+      "mean_ms": 0.0036,
+      "min_ms": 0.0031,
+      "max_ms": 0.0044,
+      "stddev_ms": 0.0003
+    },
+    "ClearSpdMips": {
+      "median_ms": 0.0212,
+      "p95_ms": 0.0222,
+      "p99_ms": 0.0227,
+      "mean_ms": 0.0212,
+      "min_ms": 0.0193,
+      "max_ms": 0.0253,
+      "stddev_ms": 0.0006
+    },
+    "ClearSpdAtomicCounterSecondary": {
+      "median_ms": 0.0069,
+      "p95_ms": 0.0070,
+      "p99_ms": 0.0072,
+      "mean_ms": 0.0069,
+      "min_ms": 0.0065,
+      "max_ms": 0.0134,
+      "stddev_ms": 0.0003
+    }
+  },
+  "framegenTotal": {
+    "median_ms": 2.0030,
+    "p95_ms": 2.0282,
+    "p99_ms": 2.0442,
+    "mean_ms": 2.0039,
+    "min_ms": 1.9057,
+    "max_ms": 3.7958,
+    "stddev_ms": 0.0923
+  },
+  "framegenPasses": {
+    "OpticalFlowPrepare": {
+      "median_ms": 0.2718,
+      "p95_ms": 0.2845,
+      "p99_ms": 0.2921,
+      "mean_ms": 0.2722,
+      "min_ms": 0.2143,
+      "max_ms": 2.0475,
+      "stddev_ms": 0.0811
+    },
+    "OpticalFlowSearch": {
+      "median_ms": 0.6149,
+      "p95_ms": 0.6200,
+      "p99_ms": 0.6258,
+      "mean_ms": 0.6175,
+      "min_ms": 0.6100,
+      "max_ms": 1.2047,
+      "stddev_ms": 0.0358
+    },
+    "FrameInterpolation": {
+      "median_ms": 1.1149,
+      "p95_ms": 1.1320,
+      "p99_ms": 1.1423,
+      "mean_ms": 1.1142,
+      "min_ms": 1.0782,
+      "max_ms": 1.1533,
+      "stddev_ms": 0.0121
+    }
+  }
+}

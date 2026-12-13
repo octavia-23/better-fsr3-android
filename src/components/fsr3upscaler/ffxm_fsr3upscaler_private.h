@@ -45,8 +45,11 @@ typedef enum Fsr3UpscalerShaderPermutationOptions
     FSR3UPSCALER_SHADER_PERMUTATION_JITTER_MOTION_VECTORS  = (1 << 3),  ///< Indicates motion vectors were generated with jitter
     FSR3UPSCALER_SHADER_PERMUTATION_DEPTH_INVERTED         = (1 << 4),  ///< Indicates input resources were generated with inverted depth
     FSR3UPSCALER_SHADER_PERMUTATION_ENABLE_SHARPENING      = (1 << 5),  ///< Enables a supplementary sharpening pass
-    FSR3UPSCALER_SHADER_PERMUTATION_FORCE_WAVE64           = (1 << 6),  ///< doesn't map to a define, selects different table
-    FSR3UPSCALER_SHADER_PERMUTATION_ALLOW_FP16             = (1 << 7),  ///< Enables fast math computations where possible
+    FSR3UPSCALER_SHADER_PERMUTATION_FORCE_WAVE64                = (1 << 6),  ///< doesn't map to a define, selects different table
+    FSR3UPSCALER_SHADER_PERMUTATION_ALLOW_FP16                  = (1 << 7),  ///< Enables fast math computations where possible
+    FSR3UPSCALER_SHADER_PERMUTATION_APPLY_BALANCED_OPT          = (1 << 8),  ///< Apply optimizations used by "Balanced" preset
+    FSR3UPSCALER_SHADER_PERMUTATION_APPLY_PERFORMANCE_OPT       = (1 << 9),  ///< Apply optimizations used by "Performance" preset
+    FSR3UPSCALER_SHADER_PERMUTATION_APPLY_ULTRA_PERFORMANCE_OPT = (1 << 10), ///< Apply optimizations used by "Ultra Performance" preset
 } Fsr3UpscalerShaderPermutationOptions;
 
 // Constants for FSR3 Upscaler dispatches. Must be kept in sync with cbFSR3Upscaler in shaders.
