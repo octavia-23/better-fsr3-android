@@ -6,6 +6,7 @@
 #endif
 
 #include <iostream>
+#include <cstdio>
 #include <cstring>
 #include <cmath>
 #include <vector>
@@ -246,7 +247,7 @@ extern "C" {
             *pProperties = {};
             pProperties->apiVersion = VK_API_VERSION_1_2;
             pProperties->limits.timestampPeriod = s_MockTimestampPeriod;
-            strcpy_s(pProperties->deviceName, "Mock Device");
+            std::snprintf(pProperties->deviceName, sizeof(pProperties->deviceName), "%s", "Mock Device");
         }
     }
 

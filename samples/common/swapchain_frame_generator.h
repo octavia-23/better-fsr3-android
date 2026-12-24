@@ -97,8 +97,15 @@ public:
 
     void init(SwapchainSync* sync,
               FfxmOpticalflowContext* ofContext = nullptr,
-              FfxmFrameInterpolationContext* fiContext = nullptr,
-              const Config& config = Config())
+              FfxmFrameInterpolationContext* fiContext = nullptr)
+    {
+        init(sync, ofContext, fiContext, Config{});
+    }
+
+    void init(SwapchainSync* sync,
+              FfxmOpticalflowContext* ofContext,
+              FfxmFrameInterpolationContext* fiContext,
+              const Config& config)
     {
         sync_ = sync;
         ofContext_ = ofContext;

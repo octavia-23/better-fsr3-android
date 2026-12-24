@@ -34,7 +34,23 @@
 #       define NOMINMAX
 #   endif
 #   include <windows.h>
+#   define FFXM_TEST_DYNAMIC_VK 1
+using TestVkLib = HMODULE;
+static TestVkLib testVkOpen() { return LoadLibraryA("vulkan-1.dll"); }
+static void* testVkSym(TestVkLib lib, const char* name) { return reinterpret_cast<void*>(GetProcAddress(lib, name)); }
+static void testVkClose(TestVkLib lib) { FreeLibrary(lib); }
+static constexpr const char* kTestVkLibName = "vulkan-1.dll";
+#elif defined(__linux__) && !defined(__ANDROID__)
+#   include <dlfcn.h>
+#   define FFXM_TEST_DYNAMIC_VK 1
+using TestVkLib = void*;
+static TestVkLib testVkOpen() { return dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL); }
+static void* testVkSym(TestVkLib lib, const char* name) { return dlsym(lib, name); }
+static void testVkClose(TestVkLib lib) { dlclose(lib); }
+static constexpr const char* kTestVkLibName = "libvulkan.so.1";
+#endif
 
+#if defined(FFXM_TEST_DYNAMIC_VK)
 static PFN_vkEnumerateDeviceExtensionProperties s_pfnRealEnumerateDeviceExtensionProperties = nullptr;
 static PFN_vkGetDeviceProcAddr s_pfnRealGetDeviceProcAddr = nullptr;
 static PFN_vkGetPhysicalDeviceProperties2 s_pfnRealGetPhysicalDeviceProperties2 = nullptr;
@@ -83,7 +99,7 @@ extern "C" {
     VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(
         VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties)
     {
-#if defined(_WIN32)
+#if defined(FFXM_TEST_DYNAMIC_VK)
         if (s_pfnRealEnumerateDeviceExtensionProperties) {
             return s_pfnRealEnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pPropertyCount, pProperties);
         }
@@ -99,7 +115,7 @@ extern "C" {
 
     VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* pName)
     {
-#if defined(_WIN32)
+#if defined(FFXM_TEST_DYNAMIC_VK)
         if (s_pfnRealGetDeviceProcAddr) {
             return s_pfnRealGetDeviceProcAddr(device, pName);
         }
@@ -112,7 +128,7 @@ extern "C" {
     VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
         VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties)
     {
-#if defined(_WIN32)
+#if defined(FFXM_TEST_DYNAMIC_VK)
         if (s_pfnRealGetPhysicalDeviceProperties2) {
             s_pfnRealGetPhysicalDeviceProperties2(physicalDevice, pProperties);
             return;
@@ -125,7 +141,7 @@ extern "C" {
     VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
         VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures)
     {
-#if defined(_WIN32)
+#if defined(FFXM_TEST_DYNAMIC_VK)
         if (s_pfnRealGetPhysicalDeviceFeatures2) {
             s_pfnRealGetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
             return;
@@ -138,7 +154,7 @@ extern "C" {
     VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
         VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties)
     {
-#if defined(_WIN32)
+#if defined(FFXM_TEST_DYNAMIC_VK)
         if (s_pfnRealGetPhysicalDeviceMemoryProperties) {
             s_pfnRealGetPhysicalDeviceMemoryProperties(physicalDevice, pMemoryProperties);
             return;
@@ -506,30 +522,30 @@ int main(int argc, char** argv)
         std::cout << "Shader Quality Preset: " << modeLabel << std::endl;
     std::cout << "======================================================================" << std::endl;
 
-#if defined(_WIN32)
-    HMODULE hVk = LoadLibraryA("vulkan-1.dll");
+#if defined(FFXM_TEST_DYNAMIC_VK)
+    TestVkLib hVk = testVkOpen();
     if (!hVk) {
-        std::cout << "INFO: vulkan-1.dll not found on host (headless CI). Skipping GPU dispatch." << std::endl;
+        std::cout << "INFO: " << kTestVkLibName << " not found on host (headless CI). Skipping GPU dispatch." << std::endl;
         return 77;
     }
 
-    s_pfnRealGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)GetProcAddress(hVk, "vkGetDeviceProcAddr");
-    s_pfnRealEnumerateDeviceExtensionProperties = (PFN_vkEnumerateDeviceExtensionProperties)GetProcAddress(hVk, "vkEnumerateDeviceExtensionProperties");
-    s_pfnRealGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)GetProcAddress(hVk, "vkGetPhysicalDeviceProperties2");
-    s_pfnRealGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)GetProcAddress(hVk, "vkGetPhysicalDeviceFeatures2");
-    s_pfnRealGetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)GetProcAddress(hVk, "vkGetPhysicalDeviceMemoryProperties");
+    s_pfnRealGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)testVkSym(hVk, "vkGetDeviceProcAddr");
+    s_pfnRealEnumerateDeviceExtensionProperties = (PFN_vkEnumerateDeviceExtensionProperties)testVkSym(hVk, "vkEnumerateDeviceExtensionProperties");
+    s_pfnRealGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)testVkSym(hVk, "vkGetPhysicalDeviceProperties2");
+    s_pfnRealGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)testVkSym(hVk, "vkGetPhysicalDeviceFeatures2");
+    s_pfnRealGetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)testVkSym(hVk, "vkGetPhysicalDeviceMemoryProperties");
 
-    s_pfnCreateInstance = (PFN_vkCreateInstance)GetProcAddress(hVk, "vkCreateInstance");
-    s_pfnDestroyInstance = (PFN_vkDestroyInstance)GetProcAddress(hVk, "vkDestroyInstance");
-    s_pfnEnumeratePhysicalDevices = (PFN_vkEnumeratePhysicalDevices)GetProcAddress(hVk, "vkEnumeratePhysicalDevices");
-    s_pfnGetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)GetProcAddress(hVk, "vkGetPhysicalDeviceProperties");
-    s_pfnGetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)GetProcAddress(hVk, "vkGetPhysicalDeviceQueueFamilyProperties");
-    s_pfnCreateDevice = (PFN_vkCreateDevice)GetProcAddress(hVk, "vkCreateDevice");
-    s_pfnDestroyDevice = (PFN_vkDestroyDevice)GetProcAddress(hVk, "vkDestroyDevice");
+    s_pfnCreateInstance = (PFN_vkCreateInstance)testVkSym(hVk, "vkCreateInstance");
+    s_pfnDestroyInstance = (PFN_vkDestroyInstance)testVkSym(hVk, "vkDestroyInstance");
+    s_pfnEnumeratePhysicalDevices = (PFN_vkEnumeratePhysicalDevices)testVkSym(hVk, "vkEnumeratePhysicalDevices");
+    s_pfnGetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)testVkSym(hVk, "vkGetPhysicalDeviceProperties");
+    s_pfnGetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)testVkSym(hVk, "vkGetPhysicalDeviceQueueFamilyProperties");
+    s_pfnCreateDevice = (PFN_vkCreateDevice)testVkSym(hVk, "vkCreateDevice");
+    s_pfnDestroyDevice = (PFN_vkDestroyDevice)testVkSym(hVk, "vkDestroyDevice");
 
     if (!s_pfnCreateInstance || !s_pfnEnumeratePhysicalDevices || !s_pfnCreateDevice) {
-        std::cout << "INFO: Failed to resolve core Vulkan entrypoints from vulkan-1.dll. Skipping." << std::endl;
-        FreeLibrary(hVk);
+        std::cout << "INFO: Failed to resolve core Vulkan entrypoints from " << kTestVkLibName << ". Skipping." << std::endl;
+        testVkClose(hVk);
         return 77;
     }
 #endif
@@ -545,8 +561,8 @@ int main(int argc, char** argv)
     VkInstance instance = VK_NULL_HANDLE;
     if (s_pfnCreateInstance(&instInfo, nullptr, &instance) != VK_SUCCESS) {
         std::cout << "INFO: vkCreateInstance failed (no compatible Vulkan driver). Skipping." << std::endl;
-#if defined(_WIN32)
-        FreeLibrary(hVk);
+#if defined(FFXM_TEST_DYNAMIC_VK)
+        testVkClose(hVk);
 #endif
         return 77;
     }
@@ -556,8 +572,8 @@ int main(int argc, char** argv)
     if (gpuCount == 0) {
         std::cout << "INFO: No physical Vulkan devices enumerated. Skipping." << std::endl;
         s_pfnDestroyInstance(instance, nullptr);
-#if defined(_WIN32)
-        FreeLibrary(hVk);
+#if defined(FFXM_TEST_DYNAMIC_VK)
+        testVkClose(hVk);
 #endif
         return 77;
     }
@@ -605,8 +621,8 @@ int main(int argc, char** argv)
     if (selectedGpu == VK_NULL_HANDLE) {
         std::cout << "INFO: No GPU supporting shaderFloat16 and compute queue. Skipping." << std::endl;
         s_pfnDestroyInstance(instance, nullptr);
-#if defined(_WIN32)
-        FreeLibrary(hVk);
+#if defined(FFXM_TEST_DYNAMIC_VK)
+        testVkClose(hVk);
 #endif
         return 77;
     }
@@ -648,13 +664,13 @@ int main(int argc, char** argv)
     HARNESS_CHECK(s_pfnCreateDevice(selectedGpu, &devInfo, nullptr, &device) == VK_SUCCESS);
     if (!device) return 1;
 
-#if defined(_WIN32)
+#if defined(FFXM_TEST_DYNAMIC_VK)
     auto loadDev = [&](const char* name) -> PFN_vkVoidFunction {
         if (s_pfnRealGetDeviceProcAddr) {
             PFN_vkVoidFunction fn = s_pfnRealGetDeviceProcAddr(device, name);
             if (fn) return fn;
         }
-        return (PFN_vkVoidFunction)GetProcAddress(hVk, name);
+        return (PFN_vkVoidFunction)testVkSym(hVk, name);
     };
 
     s_pfnGetDeviceQueue = (PFN_vkGetDeviceQueue)loadDev("vkGetDeviceQueue");
@@ -711,13 +727,13 @@ int main(int argc, char** argv)
     s_pfnDestroyDevice(device, nullptr);
     s_pfnDestroyInstance(instance, nullptr);
 
-#if defined(_WIN32)
+#if defined(FFXM_TEST_DYNAMIC_VK)
     s_pfnRealGetDeviceProcAddr = nullptr;
     s_pfnRealEnumerateDeviceExtensionProperties = nullptr;
     s_pfnRealGetPhysicalDeviceProperties2 = nullptr;
     s_pfnRealGetPhysicalDeviceFeatures2 = nullptr;
     s_pfnRealGetPhysicalDeviceMemoryProperties = nullptr;
-    FreeLibrary(hVk);
+    testVkClose(hVk);
 #endif
 
     std::cout << "\n======================================================================" << std::endl;
