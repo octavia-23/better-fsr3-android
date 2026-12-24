@@ -310,3 +310,44 @@ jobs:
           cmake -S consumer-smoke -B build-consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/install-prefix"
           cmake --build build-consumer
           ./build-consumer/smoke
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android, windows, android-sample, linux-lavapipe]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v5
+        with:
+          path: release-artifacts
+
+      - name: Package release archive
+        run: |
+          set -eux
+          mkdir -p dist/include
+          cp -r include/* dist/include/
+          cp LICENSES/MIT.txt dist/LICENSE.txt
+          cp docs/integration.md dist/INTEGRATION.md
+          mkdir -p dist/lib
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            mkdir -p "dist/lib/$abi"
+            cp "release-artifacts/android-$abi/"*.a "dist/lib/$abi/"
+          done
+          mkdir -p dist/lib/windows-x64
+          cp release-artifacts/windows-x64/*.lib dist/lib/windows-x64/
+          tar -czf "better-fsr3-android-${GITHUB_REF_NAME}.tar.gz" -C dist .
+          cp release-artifacts/android-sample-apk/app-debug.apk "better-fsr3-android-sample-${GITHUB_REF_NAME}.apk"
+          ls -lh better-fsr3-android-*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            better-fsr3-android-${{ github.ref_name }}.tar.gz
+            better-fsr3-android-sample-${{ github.ref_name }}.apk

@@ -147,7 +147,7 @@ Toolchain: Android NDK r29 (or r27+), SDK 35, OpenJDK 17/21, CMake 3.22.1+, Ninj
 | [`samples/windows/`](samples/windows/) | Win32 x64 MSVC sample |
 | [`tests/`](tests/) | `test_milestone2.cpp` (contracts & profiler) and `test_image_quality.cpp` (PSNR/SSIM + framegen) |
 | [`tools/`](tools/) | Benchmark runners, anomaly analyzers, and shader helpers |
-| [`docs/`](docs/) | [`benchmarks.md`](docs/benchmarks.md), [`FSR3_PORT_PLAN.md`](docs/FSR3_PORT_PLAN.md), [`MASTER_EXECUTION_PLAN.md`](docs/MASTER_EXECUTION_PLAN.md) |
+| [`docs/`](docs/) | [`integration.md`](docs/integration.md), [`benchmarks.md`](docs/benchmarks.md), [`FSR3_PORT_PLAN.md`](docs/FSR3_PORT_PLAN.md), [`MASTER_EXECUTION_PLAN.md`](docs/MASTER_EXECUTION_PLAN.md) |
 | [`artifacts/`](artifacts/) | Raw CSV/JSON telemetry datasets and reports |
 
 ---

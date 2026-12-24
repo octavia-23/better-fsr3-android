@@ -104,8 +104,8 @@ flowchart TD
 4. **Prebuilt Shader Synchronization**:
    - Recompiled all 64 Accumulate permutations (24 unique blobs) via `FidelityFX_SC.exe` ensuring binary parity across prebuilt and source shader compiler builds.
 5. **Acceptance Invariants**:
-   - **Phase 1 Invariants**: 100% verified (626/626 checks passed, 0 failures, SSIM 0.9198, PSNR 25.35 dB, bit-exact replay verified).
-   - **CTest**: 100% pass (`test_milestone2` + `test_image_quality`).
+   - **Phase 1 Invariants**: 100% verified (748/748 checks passed, 0 failures, SSIM `0.9438` vs bilinear `0.9249`, PSNR `27.42 dB` vs bilinear `25.28 dB`, `+2.14 dB` gain, bit-exact replay verified on RTX 4050 vs unjittered analytical native ground truth).
+   - **CTest**: 100% pass (`test_milestone2`, `test_image_quality`, `test_image_performance`, `test_image_spd_quads`, `test_frame_generation`, `test_hdr_upscaling`, `test_dynamic_resolution`, `test_reactive_mask`).
 
 ---
 
