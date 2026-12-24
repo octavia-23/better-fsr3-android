@@ -136,11 +136,12 @@ public:
     const RenderTarget& reconstructedPrevNearestDepth() const { return reconstructedPrevNearestDepth_; }
 
     // Frame Generation (Optical Flow + Frame Interpolation) lifecycle & dispatch
-    bool initFrameGen(VkContext& ctx);
+    bool initFrameGen(VkContext& ctx, VkFormat outputFormat = Scene::kOutputFormat);
     void destroyFrameGen();
     bool dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
                           float interpolationTime, bool reset,
                           const arm::FfxmVkProfilingDescription* profilingDesc = nullptr);
+    bool hasFrameGenHistory() const { return frameGenInitialized_ && !frameGenFirstDispatch_; }
     bool isFrameGenInitialized() const { return frameGenInitialized_; }
     const RenderTarget& interpolatedOutput() const { return interpolatedOutput_; }
     const RenderTarget& opticalFlowOutput() const { return opticalFlowOutput_; }
@@ -170,6 +171,7 @@ private:
     std::unique_ptr<arm::FfxmFrameInterpolationContext> fiContext_;
     RenderTarget                                        opticalFlowOutput_;
     RenderTarget                                        interpolatedOutput_;
+    RenderTarget                                        sceneChangeDetection_;
     bool                                                frameGenInitialized_ = false;
     bool                                                frameGenFirstDispatch_ = true;
 };

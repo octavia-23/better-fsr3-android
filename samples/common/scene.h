@@ -42,7 +42,8 @@ public:
     static constexpr VkFormat kDepthFormat  = VK_FORMAT_D32_SFLOAT;
     static constexpr VkFormat kOutputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
-    bool init(VkContext& ctx, VkExtent2D renderExtent, VkExtent2D displayExtent);
+    bool init(VkContext& ctx, VkExtent2D renderExtent, VkExtent2D displayExtent,
+              VkFormat outputFormat = kOutputFormat);
     void destroy(VkContext& ctx);
 
     // Records the low-resolution pass. Leaves color/motion in

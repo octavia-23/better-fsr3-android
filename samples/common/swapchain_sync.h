@@ -14,6 +14,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -121,7 +122,7 @@ public:
               const std::vector<VkImage>& swapchainImages,
               const VkCommandBuffer* commandBuffers,
               VkSemaphore* acquireSemaphores,
-              VkSemaphore* releaseSemaphores,
+              const std::vector<VkSemaphore>& presentSemaphores,
               VkFence* inFlightFences)
     {
         device_ = device;
@@ -129,13 +130,12 @@ public:
         swapchain_ = swapchain;
         swapchainImages_ = swapchainImages;
         pCallerAcquireSemaphores_ = acquireSemaphores;
-        pCallerReleaseSemaphores_ = releaseSemaphores;
+        presentSemaphores_ = presentSemaphores;
         pCallerInFlightFences_ = inFlightFences;
 
         for (uint32_t i = 0; i < kFramesInFlight; ++i) {
             commandBuffers_[i] = commandBuffers ? commandBuffers[i] : VK_NULL_HANDLE;
             acquireSemaphores_[i] = acquireSemaphores ? acquireSemaphores[i] : VK_NULL_HANDLE;
-            releaseSemaphores_[i] = releaseSemaphores ? releaseSemaphores[i] : VK_NULL_HANDLE;
             inFlightFences_[i] = inFlightFences ? inFlightFences[i] : VK_NULL_HANDLE;
         }
         frame_ = 0;
@@ -150,9 +150,7 @@ public:
         surfaceLost_ = false;
         lastPresentResult_ = PresentResult::Success;
         totalFramesSubmitted_ = 0;
-        lastPresentTimeNs_ = 0;
-        stats_ = PacingStats();
-        recentIntervalsNs_.clear();
+        resetPacingStats();
     }
 
     /// Clears all retained Vulkan handles, caller pointers, and sync state without
@@ -161,16 +159,13 @@ public:
     {
         device_ = VK_NULL_HANDLE;
         queue_ = VK_NULL_HANDLE;
-        swapchain_ = VK_NULL_HANDLE;
-        swapchainImages_.clear();
+        clearSwapchain();
         pCallerAcquireSemaphores_ = nullptr;
-        pCallerReleaseSemaphores_ = nullptr;
         pCallerInFlightFences_ = nullptr;
 
         for (uint32_t i = 0; i < kFramesInFlight; ++i) {
             commandBuffers_[i] = VK_NULL_HANDLE;
             acquireSemaphores_[i] = VK_NULL_HANDLE;
-            releaseSemaphores_[i] = VK_NULL_HANDLE;
             inFlightFences_[i] = VK_NULL_HANDLE;
         }
 
@@ -186,9 +181,7 @@ public:
         surfaceLost_ = false;
         lastPresentResult_ = PresentResult::Success;
         totalFramesSubmitted_ = 0;
-        lastPresentTimeNs_ = 0;
-        stats_ = PacingStats();
-        recentIntervalsNs_.clear();
+        resetPacingStats();
     }
 
     void setPacingConfig(const PacingConfig& config)
@@ -202,18 +195,29 @@ public:
         } else {
             pacingConfig_.targetFrameTimeNs = 16666666ull;
         }
-        lastPresentTimeNs_ = 0;
+        resetPacingStats();
     }
 
     const PacingConfig& pacingConfig() const { return pacingConfig_; }
-    const PacingStats& pacingStats() const { return stats_; }
+    const PacingStats& pacingStats() const { calculatePacingStats(); return stats_; }
     uint64_t totalFramesSubmitted() const { return totalFramesSubmitted_; }
 
     void resetPacingStats()
     {
         stats_ = PacingStats();
-        recentIntervalsNs_.clear();
+        statsDirty_ = false;
+        intervalCursor_ = intervalCount_ = 0;
+        nextPresentNs_ = 0;
         lastPresentTimeNs_ = 0;
+    }
+
+    // Invalidate the old bindings before their owner destroys the swapchain.
+    void clearSwapchain()
+    {
+        swapchain_ = VK_NULL_HANDLE;
+        swapchainImages_.clear();
+        presentSemaphores_.clear();
+        imageAcquired_ = false;
     }
 
     void onSwapchainRecreated()
@@ -245,9 +249,13 @@ public:
     void notifyRecoveryFailed() { recoveryFailed_ = true; }
     void notifySurfaceLost() { surfaceLost_ = true; }
 
+    VkSemaphore presentSemaphore(uint32_t imageIndex) const
+    {
+        return imageIndex < presentSemaphores_.size() ? presentSemaphores_[imageIndex] : VK_NULL_HANDLE;
+    }
+
     VkFence inFlightFence(uint32_t i) const { return (i < kFramesInFlight) ? inFlightFences_[i] : VK_NULL_HANDLE; }
     VkSemaphore acquireSemaphore(uint32_t i) const { return (i < kFramesInFlight) ? acquireSemaphores_[i] : VK_NULL_HANDLE; }
-    VkSemaphore releaseSemaphore(uint32_t i) const { return (i < kFramesInFlight) ? releaseSemaphores_[i] : VK_NULL_HANDLE; }
     VkCommandBuffer commandBuffer(uint32_t i) const { return (i < kFramesInFlight) ? commandBuffers_[i] : VK_NULL_HANDLE; }
 
     VkDevice device() const { return device_; }
@@ -255,7 +263,6 @@ public:
     VkSwapchainKHR swapchain() const { return swapchain_; }
     const std::vector<VkImage>& swapchainImages() const { return swapchainImages_; }
     const VkSemaphore* callerAcquireSemaphores() const { return pCallerAcquireSemaphores_; }
-    const VkSemaphore* callerReleaseSemaphores() const { return pCallerReleaseSemaphores_; }
     const VkFence* callerInFlightFences() const { return pCallerInFlightFences_; }
 
     bool resetFrameSyncObjects(uint32_t frameIndex)
@@ -295,7 +302,6 @@ public:
         }
 
         VkSemaphore newAcquireSem = VK_NULL_HANDLE;
-        VkSemaphore newReleaseSem = VK_NULL_HANDLE;
         VkSemaphoreCreateInfo semInfo = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         res = fn_.vkCreateSemaphore(device_, &semInfo, nullptr, &newAcquireSem);
         if (res != VK_SUCCESS) {
@@ -308,37 +314,20 @@ public:
             return false;
         }
 
-        res = fn_.vkCreateSemaphore(device_, &semInfo, nullptr, &newReleaseSem);
-        if (res != VK_SUCCESS) {
-            if (res == VK_ERROR_DEVICE_LOST) {
-                deviceLost_ = true;
-            } else {
-                recoveryFailed_ = true;
-            }
-            fn_.vkDestroySemaphore(device_, newAcquireSem, nullptr);
-            fn_.vkDestroyFence(device_, newFence, nullptr);
-            return false;
-        }
-
         // 2. All temporary objects created successfully.
         // Save old handles for safe destruction.
         VkFence oldFence = inFlightFences_[frameIndex];
         VkSemaphore oldAcquire = acquireSemaphores_[frameIndex];
-        VkSemaphore oldRelease = releaseSemaphores_[frameIndex];
 
         // Atomically replace internal and caller-owned handles in lockstep
         inFlightFences_[frameIndex] = newFence;
         acquireSemaphores_[frameIndex] = newAcquireSem;
-        releaseSemaphores_[frameIndex] = newReleaseSem;
 
         if (pCallerInFlightFences_) {
             pCallerInFlightFences_[frameIndex] = newFence;
         }
         if (pCallerAcquireSemaphores_) {
             pCallerAcquireSemaphores_[frameIndex] = newAcquireSem;
-        }
-        if (pCallerReleaseSemaphores_) {
-            pCallerReleaseSemaphores_[frameIndex] = newReleaseSem;
         }
 
         // 3. Destroy old objects only now that new ones are in place.
@@ -347,9 +336,6 @@ public:
         }
         if (oldAcquire != VK_NULL_HANDLE) {
             fn_.vkDestroySemaphore(device_, oldAcquire, nullptr);
-        }
-        if (oldRelease != VK_NULL_HANDLE) {
-            fn_.vkDestroySemaphore(device_, oldRelease, nullptr);
         }
 
         fenceReset_ = false;
@@ -361,7 +347,8 @@ public:
 
     bool beginFrame(uint32_t* outImageIndex)
     {
-        if (isTerminalError() || !device_ || !outImageIndex || swapchainImages_.empty()) {
+        if (isTerminalError() || !device_ || !swapchain_ || !outImageIndex ||
+            swapchainImages_.empty() || presentSemaphores_.size() != swapchainImages_.size()) {
             return false;
         }
 
@@ -466,7 +453,8 @@ public:
         if (swapchainImages_.empty() || imageIndex >= swapchainImages_.size()) {
             return false;
         }
-        if (imageIndex != acquiredImageIndex_) {
+        const VkSemaphore presentReady = presentSemaphore(imageIndex);
+        if (imageIndex != acquiredImageIndex_ || presentReady == VK_NULL_HANDLE) {
             return false;
         }
 
@@ -490,7 +478,7 @@ public:
         submit.commandBufferCount   = 1;
         submit.pCommandBuffers      = &commandBuffers_[frame_];
         submit.signalSemaphoreCount = 1;
-        submit.pSignalSemaphores    = &releaseSemaphores_[frame_];
+        submit.pSignalSemaphores    = &presentReady;
 
         VkResult submitRes = fn_.vkQueueSubmit(queue_, 1, &submit, inFlightFences_[frame_]);
         if (submitRes != VK_SUCCESS) {
@@ -510,9 +498,9 @@ public:
         fenceReset_ = false;
 
         // Pacing cadence stabilization:
-        if (pacingConfig_.mode == PacingMode::TargetFps && lastPresentTimeNs_ > 0) {
+        if (pacingConfig_.mode == PacingMode::TargetFps && nextPresentNs_ > 0) {
             uint64_t nowNs = getCurrentTimeNs();
-            uint64_t targetWakeNs = lastPresentTimeNs_ + pacingConfig_.targetFrameTimeNs;
+            const uint64_t targetWakeNs = nextPresentNs_;
             if (nowNs < targetWakeNs) {
                 uint64_t sleepNs = targetWakeNs - nowNs;
                 performSleepNs(sleepNs);
@@ -523,7 +511,7 @@ public:
 
         VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         present.waitSemaphoreCount = 1;
-        present.pWaitSemaphores    = &releaseSemaphores_[frame_];
+        present.pWaitSemaphores    = &presentReady;
         present.swapchainCount     = 1;
         present.pSwapchains        = &swapchain_;
         present.pImageIndices      = &imageIndex;
@@ -588,7 +576,8 @@ public:
         if (swapchainImages_.empty() || imageIndex >= swapchainImages_.size()) {
             return false;
         }
-        if (imageIndex != acquiredImageIndex_) {
+        const VkSemaphore presentReady = presentSemaphore(imageIndex);
+        if (imageIndex != acquiredImageIndex_ || presentReady == VK_NULL_HANDLE) {
             return false;
         }
 
@@ -630,8 +619,9 @@ public:
         toTransfer.image               = swapchainImages_[imageIndex];
         toTransfer.subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
+        // Both the layout transition and clear must wait for image acquisition.
         fn_.vkCmdPipelineBarrier(commandBuffers_[frame_],
-                                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, nullptr, 0, nullptr, 1, &toTransfer);
 
@@ -679,7 +669,7 @@ public:
         submit.commandBufferCount   = 1;
         submit.pCommandBuffers      = &commandBuffers_[frame_];
         submit.signalSemaphoreCount = 1;
-        submit.pSignalSemaphores    = &releaseSemaphores_[frame_];
+        submit.pSignalSemaphores    = &presentReady;
 
         VkResult submitRes = fn_.vkQueueSubmit(queue_, 1, &submit, inFlightFences_[frame_]);
         if (submitRes != VK_SUCCESS) {
@@ -701,7 +691,7 @@ public:
         // Present image to return ownership to the swapchain presentation engine
         VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         present.waitSemaphoreCount = 1;
-        present.pWaitSemaphores    = &releaseSemaphores_[frame_];
+        present.pWaitSemaphores    = &presentReady;
         present.swapchainCount     = 1;
         present.pSwapchains        = &swapchain_;
         present.pImageIndices      = &imageIndex;
@@ -784,61 +774,89 @@ private:
         stats_.totalPresentedFrames++;
         if (lastPresentTimeNs_ > 0 && presentTimeNs >= lastPresentTimeNs_) {
             uint64_t intervalNs = presentTimeNs - lastPresentTimeNs_;
-            recentIntervalsNs_.push_back(intervalNs);
-            if (recentIntervalsNs_.size() > 256) {
-                recentIntervalsNs_.erase(recentIntervalsNs_.begin());
-            }
-
-            size_t n = recentIntervalsNs_.size();
-            double sumMs = 0.0;
-            std::vector<double> jittersMs;
-            jittersMs.reserve(n);
-
-            double targetMs = (double)pacingConfig_.targetFrameTimeNs * 1e-6;
-
-            for (uint64_t intNs : recentIntervalsNs_) {
-                double intMs = (double)intNs * 1e-6;
-                sumMs += intMs;
-                double jitter = std::fabs(intMs - targetMs);
-                jittersMs.push_back(jitter);
-            }
-
-            stats_.meanIntervalMs = sumMs / (double)n;
-
-            double sumSqDiff = 0.0;
-            for (uint64_t intNs : recentIntervalsNs_) {
-                double intMs = (double)intNs * 1e-6;
-                double diff = intMs - stats_.meanIntervalMs;
-                sumSqDiff += diff * diff;
-            }
-            stats_.varianceMs2 = sumSqDiff / (double)n;
-            stats_.stdDevMs = std::sqrt(stats_.varianceMs2);
-
-            std::sort(jittersMs.begin(), jittersMs.end());
-            size_t idx95 = (size_t)std::ceil(0.95 * n) - 1;
-            size_t idx99 = (size_t)std::ceil(0.99 * n) - 1;
-            stats_.p95JitterMs = jittersMs[(std::min)(idx95, n - 1)];
-            stats_.p99JitterMs = jittersMs[(std::min)(idx99, n - 1)];
-            stats_.maxJitterMs = jittersMs.back();
+            recentIntervalsNs_[intervalCursor_] = intervalNs;
+            intervalCursor_ = (intervalCursor_ + 1) % kWindow;
+            if (intervalCount_ < kWindow) ++intervalCount_;
+            statsDirty_ = true;
         }
         lastPresentTimeNs_ = presentTimeNs;
+        // Preserve phase across small early wakeups and small late overshoots.
+        // After a large miss (or clock jump), rebase so we never burst catch-up frames.
+        const auto period = pacingConfig_.targetFrameTimeNs;
+        const uint64_t maxDrift = period / 4;
+        if (!nextPresentNs_) {
+            nextPresentNs_ = presentTimeNs;
+        } else if (presentTimeNs < nextPresentNs_) {
+            if (nextPresentNs_ - presentTimeNs > maxDrift)
+                nextPresentNs_ = presentTimeNs;
+        } else if (presentTimeNs - nextPresentNs_ > maxDrift) {
+            nextPresentNs_ = presentTimeNs;
+        }
+        nextPresentNs_ += period;
+    }
+
+    void calculatePacingStats() const
+    {
+        if (!statsDirty_) return;
+        const size_t n = intervalCount_;
+        if (n == 0) {
+            statsDirty_ = false;
+            return;
+        }
+        double sumMs = 0.0;
+        std::array<double, kWindow> jittersMs;
+
+        double targetMs = (double)pacingConfig_.targetFrameTimeNs * 1e-6;
+
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t intNs = recentIntervalsNs_[i];
+            double intMs = (double)intNs * 1e-6;
+            sumMs += intMs;
+            double jitter = std::fabs(intMs - targetMs);
+            jittersMs[i] = jitter;
+        }
+
+        stats_.meanIntervalMs = sumMs / (double)n;
+
+        double sumSqDiff = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t intNs = recentIntervalsNs_[i];
+            double intMs = (double)intNs * 1e-6;
+            double diff = intMs - stats_.meanIntervalMs;
+            sumSqDiff += diff * diff;
+        }
+        stats_.varianceMs2 = sumSqDiff / (double)n;
+        stats_.stdDevMs = std::sqrt(stats_.varianceMs2);
+
+        std::sort(jittersMs.begin(), jittersMs.begin() + n);
+        size_t idx95 = (size_t)std::ceil(0.95 * n) - 1;
+        size_t idx99 = (size_t)std::ceil(0.99 * n) - 1;
+        stats_.p95JitterMs = jittersMs[(std::min)(idx95, n - 1)];
+        stats_.p99JitterMs = jittersMs[(std::min)(idx99, n - 1)];
+        stats_.maxJitterMs = jittersMs[n - 1];
+        statsDirty_ = false;
     }
 
     PacingConfig             pacingConfig_;
-    PacingStats              stats_;
+    mutable PacingStats      stats_;
+    mutable bool             statsDirty_ = false;
     uint64_t                 totalFramesSubmitted_ = 0;
     uint64_t                 lastPresentTimeNs_ = 0;
-    std::vector<uint64_t>    recentIntervalsNs_;
+    uint64_t                 nextPresentNs_ = 0;
+    static constexpr size_t  kWindow = 256;
+    std::array<uint64_t, kWindow> recentIntervalsNs_{};
+    size_t intervalCursor_ = 0, intervalCount_ = 0;
     VkDevice                 device_ = VK_NULL_HANDLE;
     VkQueue                  queue_ = VK_NULL_HANDLE;
     VkSwapchainKHR           swapchain_ = VK_NULL_HANDLE;
     std::vector<VkImage>     swapchainImages_;
     VkCommandBuffer          commandBuffers_[kFramesInFlight] = {};
     VkSemaphore              acquireSemaphores_[kFramesInFlight] = {};
-    VkSemaphore              releaseSemaphores_[kFramesInFlight] = {};
+    // Reacquiring an image and waiting on its acquire semaphore orders reuse
+    // after the presentation engine finishes its previous wait for that image.
+    std::vector<VkSemaphore> presentSemaphores_;
     VkFence                  inFlightFences_[kFramesInFlight] = {};
     VkSemaphore*             pCallerAcquireSemaphores_ = nullptr;
-    VkSemaphore*             pCallerReleaseSemaphores_ = nullptr;
     VkFence*                 pCallerInFlightFences_ = nullptr;
     uint32_t                 frame_ = 0;
     bool                     swapchainSuboptimal_ = false;

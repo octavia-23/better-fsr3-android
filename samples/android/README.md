@@ -7,6 +7,54 @@ A minimal NativeActivity app that renders a procedural scene at reduced
 resolution, upscales it 2x with Arm ASR, and presents the result. It exists to
 make the Android port verifiable on a device rather than only at compile time.
 
+## Frame pacing and output bandwidth
+
+The Android sample reads these properties when it creates its render targets.
+Restart the activity between comparisons. These settings persist until cleared
+or the device restarts.
+
+| Property | Values | Default |
+|---|---|---|
+| debug.fsr3.fps | 60, 90, 120 | FIFO with the GPU fence lock and no software cap |
+| debug.fsr3.framegen | 0, 1 | 0 |
+| debug.fsr3.output | rgba16f, rgba8 | rgba16f |
+| debug.fsr3.spd_quads | 0, 1 | 0 (shared memory) |
+
+The FPS value caps presentations. With frame generation active, 60, 90 and
+120 presentations per second correspond to 30, 45 and 60 real frames per
+second after the first frame. A cap does not switch the display refresh rate.
+Choose a matching refresh rate or an integer divisor to avoid uneven cadence.
+The pacing statistics describe CPU present calls. Use SurfaceFlinger actual
+presentation timestamps for displayed FPS.
+
+For an SDR bandwidth comparison, hold the preset, cap and frame generation
+constant and change only the output format. RGBA8 halves the nominal bytes
+per pixel in the presentation image, frame interpolation history and generated
+image. It quantizes and clamps color before the final blit. Internal temporal
+upscaling history remains RGBA16F. Use the default for HDR or when precision
+matters. The SDK exposes separate back-buffer and output flags. The Android
+sample switches both together.
+
+Set debug.fsr3.spd_quads to 1 to request compute subgroup quad reductions for
+the luma and shading-change pyramids. Unsupported GPUs use the shared-memory
+path. Check the ArmASR log for "FSR3 pyramid reduction" to confirm the selected
+path. Both use FP32 reductions even if other shader code uses FP16.
+Benchmark this switch separately from the output format change.
+
+```sh
+adb shell setprop debug.fsr3.fps 120
+adb shell setprop debug.fsr3.framegen 1
+adb shell setprop debug.fsr3.output rgba8
+adb shell am force-stop com.arm.asr.sample
+adb shell am start -n com.arm.asr.sample/android.app.NativeActivity
+```
+
+Restore the defaults before the next launch.
+
+```sh
+adb shell "setprop debug.fsr3.fps ''; setprop debug.fsr3.framegen ''; setprop debug.fsr3.output ''; setprop debug.fsr3.spd_quads ''"
+```
+
 ## Prerequisites
 
 | | |

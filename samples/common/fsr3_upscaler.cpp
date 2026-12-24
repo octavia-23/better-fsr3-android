@@ -6,10 +6,19 @@
 #include "vk_context.h"
 
 #include <cstring>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 using namespace arm;
 
 namespace {
+
+FfxmSurfaceFormat presentationFormat(const Scene& scene)
+{
+    return scene.output().format == VK_FORMAT_R8G8B8A8_UNORM
+        ? FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM : FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+}
 
 // FSR 3.1.4 takes resources as FfxmResource, which pairs the API handle with a
 // description the backend uses to derive views and barriers.
@@ -220,6 +229,12 @@ bool Fsr3Upscaler::init(VkContext& ctx, VkExtent2D renderExtent, VkExtent2D disp
     // 3. FSR3 context.
     FfxmFsr3UpscalerContextDescription contextDesc = {};
     contextDesc.flags            = initializationFlags();
+#if defined(__ANDROID__)
+    char useQuads[PROP_VALUE_MAX] = {};
+    __system_property_get("debug.fsr3.spd_quads", useQuads);
+    if (std::strcmp(useQuads, "1") == 0)
+        contextDesc.flags |= FFXM_FSR3UPSCALER_ENABLE_SPD_QUADS;
+#endif
     contextDesc.maxRenderSize    = {renderExtent.width, renderExtent.height};
     contextDesc.maxUpscaleSize   = {displayExtent.width, displayExtent.height};
     contextDesc.backendInterface = interface_;
@@ -333,7 +348,7 @@ bool Fsr3Upscaler::dispatch(VkCommandBuffer cmd, const Scene& scene, VkExtent2D 
                                               FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS,
                                               kReconDepthName, sharedFlags);
 
-    desc.output = wrap(scene.output(), FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+    desc.output = wrap(scene.output(), presentationFormat(scene),
                        FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS,
                        kOutputName);
 
@@ -379,8 +394,10 @@ void Fsr3Upscaler::destroy()
     device_ = VK_NULL_HANDLE;
 }
 
-bool Fsr3Upscaler::initFrameGen(VkContext& ctx)
+bool Fsr3Upscaler::initFrameGen(VkContext& ctx, VkFormat outputFormat)
 {
+    if (outputFormat != Scene::kOutputFormat && outputFormat != VK_FORMAT_R8G8B8A8_UNORM)
+        return false;
     if (!contextCreated_ || displayExtent_.width == 0 || displayExtent_.height == 0)
         return false;
 
@@ -401,9 +418,17 @@ bool Fsr3Upscaler::initFrameGen(VkContext& ctx)
         return false;
     }
 
-    if (!createTarget(ctx, interpolatedOutput_, VK_FORMAT_R16G16B16A16_SFLOAT, displayExtent_,
+    if (!createTarget(ctx, interpolatedOutput_, outputFormat, displayExtent_,
                       uavSampledUsage, VK_IMAGE_ASPECT_COLOR_BIT)) {
         LOGE("Failed to allocate interpolatedOutput_");
+        destroyFrameGen();
+        return false;
+    }
+
+    const VkExtent2D scdExtent = {1u, 1u};
+    if (!createTarget(ctx, sceneChangeDetection_, VK_FORMAT_R32_UINT, scdExtent,
+                      uavSampledUsage, VK_IMAGE_ASPECT_COLOR_BIT)) {
+        LOGE("Failed to allocate sceneChangeDetection_");
         destroyFrameGen();
         return false;
     }
@@ -426,6 +451,8 @@ bool Fsr3Upscaler::initFrameGen(VkContext& ctx)
     std::memset(fiContext_.get(), 0, sizeof(FfxmFrameInterpolationContext));
     FfxmFrameInterpolationContextDescription fiDesc = {};
     fiDesc.flags            = FFXM_FRAMEINTERPOLATION_ENABLE_HALF_PRECISION;
+    if (outputFormat == VK_FORMAT_R8G8B8A8_UNORM)
+        fiDesc.flags |= FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_BACKBUFFER | FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT;
     fiDesc.maxDisplaySize   = {displayExtent_.width, displayExtent_.height};
     fiDesc.backendInterface = interface_;
     err = ffxmFrameInterpolationContextCreate(fiContext_.get(), &fiDesc);
@@ -461,6 +488,7 @@ void Fsr3Upscaler::destroyFrameGen()
     if (device_ != VK_NULL_HANDLE) {
         destroyTarget(device_, opticalFlowOutput_);
         destroyTarget(device_, interpolatedOutput_);
+        destroyTarget(device_, sceneChangeDetection_);
     }
     frameGenInitialized_   = false;
     frameGenFirstDispatch_ = true;
@@ -482,7 +510,7 @@ bool Fsr3Upscaler::dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
     static wchar_t kFiReconDepth[]     = L"FI_ReconDepth";
 
     const FfxmResourceFlags ofFlags = frameGenFirstDispatch_ ? FFXM_RESOURCE_FLAGS_UNDEFINED : FFXM_RESOURCE_FLAGS_NONE;
-    const FfxmResourceStates ofState = frameGenFirstDispatch_ ? FFXM_RESOURCE_STATE_GENERIC_READ : FFXM_RESOURCE_STATE_UNORDERED_ACCESS;
+    const FfxmResourceStates ofState = FFXM_RESOURCE_STATE_UNORDERED_ACCESS;
 
     if (profilingDesc && profilingDesc->mode != FFXM_GPU_PROFILING_MODE_DISABLED) {
         ffxmSetProfilingDescriptionVK(&interface_, profilingDesc);
@@ -490,10 +518,13 @@ bool Fsr3Upscaler::dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
 
     FfxmOpticalflowDispatchDescription ofDisp = {};
     ofDisp.commandList       = ffxmGetCommandListVK(cmd);
-    ofDisp.color             = wrap(scene.output(), FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+    ofDisp.color             = wrap(scene.output(), presentationFormat(scene),
                                     FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kOfColorName);
     ofDisp.opticalFlowVector = wrap(opticalFlowOutput_, FFXM_SURFACE_FORMAT_R16G16_FLOAT,
                                     FFXM_RESOURCE_USAGE_UAV, ofState, kOfVecName, ofFlags);
+    static wchar_t kScdName[] = L"FG_SceneChangeDetection";
+    ofDisp.opticalFlowSCD    = wrap(sceneChangeDetection_, FFXM_SURFACE_FORMAT_R32_UINT,
+                                    FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kScdName);
     ofDisp.reset             = reset || frameGenFirstDispatch_;
 
     FfxmErrorCode err = ffxmOpticalflowContextDispatch(ofContext_.get(), &ofDisp);
@@ -509,15 +540,15 @@ bool Fsr3Upscaler::dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
 
     FfxmFrameInterpolationDispatchDescription fiDisp = {};
     fiDisp.commandList                   = ffxmGetCommandListVK(cmd);
-    fiDisp.currentBackBuffer             = wrap(scene.output(), FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
-                                                FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_COMPUTE_READ, kFiBackBufName);
-    fiDisp.currentInterpolatedOutput     = wrap(interpolatedOutput_, FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+    fiDisp.currentBackBuffer             = wrap(scene.output(), presentationFormat(scene),
+                                                FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kFiBackBufName);
+    fiDisp.currentInterpolatedOutput     = wrap(interpolatedOutput_, presentationFormat(scene),
                                                 FFXM_RESOURCE_USAGE_UAV,
-                                                frameGenFirstDispatch_ ? FFXM_RESOURCE_STATE_GENERIC_READ : FFXM_RESOURCE_STATE_PIXEL_READ,
+                                                FFXM_RESOURCE_STATE_UNORDERED_ACCESS,
                                                 kFiInterpOutName,
                                                 frameGenFirstDispatch_ ? FFXM_RESOURCE_FLAGS_UNDEFINED : FFXM_RESOURCE_FLAGS_NONE);
     fiDisp.opticalFlowVector             = wrap(opticalFlowOutput_, FFXM_SURFACE_FORMAT_R16G16_FLOAT,
-                                                FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_COMPUTE_READ, kOfVecName);
+                                                FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kOfVecName);
     fiDisp.dilatedDepth                  = wrap(dilatedDepth_, FFXM_SURFACE_FORMAT_R32_FLOAT,
                                                 static_cast<FfxmResourceUsage>(FFXM_RESOURCE_USAGE_RENDERTARGET | FFXM_RESOURCE_USAGE_UAV),
                                                 FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kFiDilatedDepth);
@@ -526,6 +557,8 @@ bool Fsr3Upscaler::dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
                                                 FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kFiDilatedMv);
     fiDisp.reconstructedPrevNearestDepth = wrap(reconstructedPrevNearestDepth_, FFXM_SURFACE_FORMAT_R32_UINT,
                                                 FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kFiReconDepth);
+    fiDisp.sceneChangeDetection          = wrap(sceneChangeDetection_, FFXM_SURFACE_FORMAT_R32_UINT,
+                                                FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS, kScdName);
     fiDisp.interpolationTime             = interpolationTime;
     fiDisp.reset                         = reset || frameGenFirstDispatch_;
 
@@ -536,33 +569,17 @@ bool Fsr3Upscaler::dispatchFrameGen(VkCommandBuffer cmd, const Scene& scene,
         return false;
     }
 
-    // Restore scene.output() to GENERAL so Scene::recordBlit can transition it cleanly for the real frame
-    VkImageMemoryBarrier restoreBarriers[2] = {};
-    restoreBarriers[0].sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    restoreBarriers[0].srcAccessMask       = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-    restoreBarriers[0].dstAccessMask       = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-    restoreBarriers[0].oldLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    restoreBarriers[0].newLayout           = VK_IMAGE_LAYOUT_GENERAL;
-    restoreBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    restoreBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    restoreBarriers[0].image               = scene.output().image;
-    restoreBarriers[0].subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-    restoreBarriers[1].sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    restoreBarriers[1].srcAccessMask       = VK_ACCESS_SHADER_WRITE_BIT;
-    restoreBarriers[1].dstAccessMask       = VK_ACCESS_SHADER_READ_BIT;
-    restoreBarriers[1].oldLayout           = VK_IMAGE_LAYOUT_GENERAL;
-    restoreBarriers[1].newLayout           = VK_IMAGE_LAYOUT_GENERAL;
-    restoreBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    restoreBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    restoreBarriers[1].image               = interpolatedOutput_.image;
-    restoreBarriers[1].subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-    vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                         0, 0, nullptr, 0, nullptr, 2, restoreBarriers);
-
+    // Unregister restores each external image to its declared GENERAL layout.
+    // The blit handles the transition to fragment sampling and back.
+    if (fiDisp.reset) {
+        // The seed is never blitted, so order its write before the next dispatch.
+        VkMemoryBarrier seed = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        seed.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        seed.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             1, &seed, 0, nullptr, 0, nullptr);
+    }
     frameGenFirstDispatch_ = false;
     return true;
 }

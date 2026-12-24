@@ -19,6 +19,7 @@
 #include "host/ffxm_fsr3upscaler.h"
 #include "host/ffxm_opticalflow.h"
 #include "host/ffxm_frameinterpolation.h"
+#include "host/ffxm_frame_pacer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -39,6 +40,8 @@ public:
         uint64_t targetFrameTimeNs    = 8333333ull;    // 1,000,000,000 / targetDisplayFps (~8.333 ms)
         bool     enableGpuPacingLock  = true;          // Prevent CPU from drifting > 1 VSYNC ahead
         float    interpolationTime    = 0.5f;          // Sub-frame interpolation ratio [0.0, 1.0]
+        bool     useDecoupledPacer    = false;         // Use library FfxmFramePacer thread when true
+        FfxmFramePacingMode pacingMode = FFXM_FRAME_PACING_MODE_DISPLAY_TIMING;
     };
 
     struct Stats {
@@ -82,6 +85,15 @@ public:
     };
 
     SwapchainFrameGenerator() = default;
+    ~SwapchainFrameGenerator() { shutdownPacer(); }
+
+    void shutdownPacer()
+    {
+        if (pacer_) {
+            ffxmFramePacerDestroy(pacer_);
+            pacer_ = nullptr;
+        }
+    }
 
     void init(SwapchainSync* sync,
               FfxmOpticalflowContext* ofContext = nullptr,
@@ -93,6 +105,32 @@ public:
         fiContext_ = fiContext;
         setConfig(config);
         resetState();
+        shutdownPacer();
+        if (config_.useDecoupledPacer && sync_) {
+            FfxmFramePacerDescription pd = {};
+            pd.mode = config_.pacingMode;
+            pd.targetDisplayFps = config_.targetDisplayFps;
+            pd.maxQueueDepth = 2;
+            pd.decoupledThread = true;
+            pd.dropWhenFull = true;
+            pd.callbacks.callbackUserData = this;
+            pd.callbacks.presentFrame = [](const FfxmFramePacerItem* item, uint64_t, void* ud) -> FfxmErrorCode {
+                auto* self = static_cast<SwapchainFrameGenerator*>(ud);
+                uint32_t img = 0;
+                if (!self->sync_ || !self->sync_->beginFrame(&img) || !self->sync_->endFrame(img)) {
+                    return FFXM_ERROR_BACKEND_API_ERROR;
+                }
+                self->recordPresentationInterval();
+                if (item->isInterpolated) {
+                    self->stats_.totalInterpolatedPresents++;
+                } else {
+                    self->stats_.totalRealPresents++;
+                }
+                self->stats_.totalPresents++;
+                return FFXM_OK;
+            };
+            ffxmFramePacerCreate(&pd, &pacer_);
+        }
     }
 
     void setConfig(const Config& config)
@@ -226,6 +264,18 @@ public:
         stats_.meanComputeOverheadMs = totalComputeOverheadMs_ / (double)(stats_.totalInterpolatedPresents + 1);
         if (overheadMs > stats_.maxComputeOverheadMs) {
             stats_.maxComputeOverheadMs = overheadMs;
+        }
+
+        // 2 & 3. Present Interpolated + Real frames (decoupled pacer thread or synchronous fallback)
+        if (pacer_) {
+            FfxmFramePacerItem interpItem = { stats_.totalSourceFrames, true, nullptr };
+            FfxmFramePacerItem realItem   = { stats_.totalSourceFrames, false, nullptr };
+            FfxmErrorCode errI = ffxmFramePacerSubmit(pacer_, &interpItem);
+            FfxmErrorCode errR = ffxmFramePacerSubmit(pacer_, &realItem);
+            result.interpolatedFramePresented = (errI == FFXM_OK);
+            result.realFramePresented = (errR == FFXM_OK);
+            result.status = (errI == FFXM_OK && errR == FFXM_OK) ? FFXM_OK : (errI != FFXM_OK ? errI : errR);
+            return result;
         }
 
         // 2. Pace & Present Interpolated Frame (Slot 1 of 2:1 sequence)
@@ -362,6 +412,7 @@ private:
     SwapchainSync*                 sync_                  = nullptr;
     FfxmOpticalflowContext*        ofContext_             = nullptr;
     FfxmFrameInterpolationContext* fiContext_             = nullptr;
+    FfxmFramePacer*                pacer_                 = nullptr;
     Config                         config_;
     Stats                          stats_;
     TimingHooks                    timingHooks_;

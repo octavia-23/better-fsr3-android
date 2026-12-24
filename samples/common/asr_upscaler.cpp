@@ -145,7 +145,10 @@ bool AsrUpscaler::dispatch(VkCommandBuffer cmd, const Scene& scene, VkExtent2D r
     desc.motionVectors = wrap(scene.motion(), FFXM_SURFACE_FORMAT_R16G16_FLOAT,
                               FFXM_RESOURCE_USAGE_RENDERTARGET,
                               FFXM_RESOURCE_STATE_COMPUTE_READ, kMotionName);
-    desc.output      = wrap(scene.output(), FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+    const FfxmSurfaceFormat outputFormat = scene.output().format == VK_FORMAT_R8G8B8A8_UNORM
+        ? FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM
+        : FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+    desc.output      = wrap(scene.output(), outputFormat,
                             FFXM_RESOURCE_USAGE_UAV, FFXM_RESOURCE_STATE_UNORDERED_ACCESS,
                             kOutputName);
 

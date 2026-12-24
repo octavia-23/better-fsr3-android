@@ -29,6 +29,7 @@ struct DeviceCapabilities {
     bool     storageWriteWithoutFormat  = false;  // shaderStorageImageWriteWithoutFormat
     bool     storageFormatsSupported    = false;  // R32F, RG16F, R32U, RGBA16F, R8
     bool     sampledFormatsSupported    = false;  // RGBA16F, D32F, RG16F
+    bool     displayTimingSupported     = false;  // VK_GOOGLE_display_timing (optional)
 
     bool sufficientForArmAsr() const {
         return spirv14 && shaderFloat16 && storage16bit &&
@@ -51,6 +52,8 @@ public:
         bool failFrameResources          = false;
         int  timestampValidBitsOverride  = -1;
         int  failSemaphoreIndex          = -1;
+        int  failPresentSemaphoreIndex   = -1;
+        uint32_t presentSemaphoreCreations = 0;
         int  failFenceIndex              = -1;
 
         const void* mockQueryResults     = nullptr;
@@ -146,6 +149,10 @@ public:
                                  VkQueryResultFlags flags) const;
     void cmdResetQueryPool(VkCommandBuffer cmd, uint32_t frameSlot, uint32_t firstQuery, uint32_t queryCount) const;
 
+    // Optional VK_GOOGLE_display_timing queries (return 0 when extension is unavailable).
+    uint64_t queryRefreshPeriodNs() const;
+    uint64_t queryLastPresentTimestampNs() const;
+
 private:
     bool createInstance();
     bool createSurface(ANativeWindow* window);
@@ -174,8 +181,10 @@ private:
     VkCommandPool   commandPool_ = VK_NULL_HANDLE;
     VkCommandBuffer commandBuffers_[kFramesInFlight] = {};
     VkSemaphore     acquireSemaphores_[kFramesInFlight] = {};
-    VkSemaphore     releaseSemaphores_[kFramesInFlight] = {};
+    std::vector<VkSemaphore> presentSemaphores_;
     VkFence         inFlightFences_[kFramesInFlight] = {};
+    PFN_vkGetRefreshCycleDurationGOOGLE vkGetRefreshCycleDurationGOOGLE_ = nullptr;
+    PFN_vkGetPastPresentationTimingGOOGLE vkGetPastPresentationTimingGOOGLE_ = nullptr;
 
     VkQueryPool     queryPools_[kFramesInFlight] = {};
     uint32_t        timestampValidBits_ = 0;

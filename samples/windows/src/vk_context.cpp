@@ -457,7 +457,7 @@ bool VkContext::createSwapchain(HWND window)
     swapchainImages_.resize(count);
     VK_CHECK(vkGetSwapchainImagesKHR(device_, swapchain_, &count, swapchainImages_.data()));
 
-    swapchainImageViews_.resize(count);
+    swapchainImageViews_.assign(count, VK_NULL_HANDLE);
     for (uint32_t i = 0; i < count; ++i) {
         VkImageViewCreateInfo viewCi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         viewCi.image                       = swapchainImages_[i];
@@ -469,6 +469,20 @@ bool VkContext::createSwapchain(HWND window)
         VK_CHECK(vkCreateImageView(device_, &viewCi, nullptr, &swapchainImageViews_[i]));
     }
 
+    // Present waits can outlive the submitting frame's fence.
+    presentSemaphores_.assign(swapchainImages_.size(), VK_NULL_HANDLE);
+    VkSemaphoreCreateInfo semCi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (VkSemaphore& semaphore : presentSemaphores_) {
+        VkResult result = vkCreateSemaphore(device_, &semCi, nullptr, &semaphore);
+        if (result != VK_SUCCESS) {
+            semaphore = VK_NULL_HANDLE;
+            LOGE("Failed to allocate a swapchain present semaphore (VkResult %d)", (int)result);
+            if (result == VK_ERROR_DEVICE_LOST)
+                sync_.notifyDeviceLost();
+            return false;
+        }
+    }
+
     LOGI("Swapchain: %ux%u, %u images, format %d", swapchainExtent_.width,
          swapchainExtent_.height, count, (int)swapchainFormat_);
     return true;
@@ -476,6 +490,13 @@ bool VkContext::createSwapchain(HWND window)
 
 void VkContext::destroySwapchain()
 {
+    sync_.clearSwapchain();
+    for (VkSemaphore semaphore : presentSemaphores_) {
+        if (semaphore == VK_NULL_HANDLE)
+            continue;
+        vkDestroySemaphore(device_, semaphore, nullptr);
+    }
+    presentSemaphores_.clear();
     for (VkImageView view : swapchainImageViews_)
         vkDestroyImageView(device_, view, nullptr);
     swapchainImageViews_.clear();
@@ -503,14 +524,13 @@ bool VkContext::createFrameResources()
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         VkSemaphoreCreateInfo semCi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VK_CHECK(vkCreateSemaphore(device_, &semCi, nullptr, &acquireSemaphores_[i]));
-        VK_CHECK(vkCreateSemaphore(device_, &semCi, nullptr, &releaseSemaphores_[i]));
 
         VkFenceCreateInfo fenceCi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         fenceCi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         VK_CHECK(vkCreateFence(device_, &fenceCi, nullptr, &inFlightFences_[i]));
     }
 
-    sync_.init(device_, queue_, swapchain_, swapchainImages_, commandBuffers_, acquireSemaphores_, releaseSemaphores_, inFlightFences_);
+    sync_.init(device_, queue_, swapchain_, swapchainImages_, commandBuffers_, acquireSemaphores_, presentSemaphores_, inFlightFences_);
     sync_.initStandardFunctions();
     return true;
 }
@@ -541,8 +561,10 @@ bool VkContext::recreateSwapchain(HWND window)
     destroySwapchain();
     bool ok = createSwapchain(window);
     if (ok) {
-        sync_.init(device_, queue_, swapchain_, swapchainImages_, commandBuffers_, acquireSemaphores_, releaseSemaphores_, inFlightFences_);
+        sync_.init(device_, queue_, swapchain_, swapchainImages_, commandBuffers_, acquireSemaphores_, presentSemaphores_, inFlightFences_);
         sync_.onSwapchainRecreated();
+    } else {
+        destroySwapchain();
     }
     return ok;
 }
@@ -599,7 +621,6 @@ void VkContext::destroy()
 
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         vkDestroySemaphore(device_, acquireSemaphores_[i], nullptr);
-        vkDestroySemaphore(device_, releaseSemaphores_[i], nullptr);
         vkDestroyFence(device_, inFlightFences_[i], nullptr);
     }
     vkDestroyCommandPool(device_, commandPool_, nullptr);

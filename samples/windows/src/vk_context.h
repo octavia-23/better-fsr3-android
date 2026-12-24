@@ -97,7 +97,7 @@ private:
     VkCommandPool   commandPool_ = VK_NULL_HANDLE;
     VkCommandBuffer commandBuffers_[kFramesInFlight] = {};
     VkSemaphore     acquireSemaphores_[kFramesInFlight] = {};
-    VkSemaphore     releaseSemaphores_[kFramesInFlight] = {};
+    std::vector<VkSemaphore> presentSemaphores_;
     VkFence         inFlightFences_[kFramesInFlight] = {};
 
     arm::SwapchainSync sync_;

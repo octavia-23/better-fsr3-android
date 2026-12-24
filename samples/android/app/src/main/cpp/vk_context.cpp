@@ -329,6 +329,10 @@ bool VkContext::createDevice()
     tryEnable(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
     if (caps_.subgroupSizeCtrl)
         enabled.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+    if (hasExtension(available, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+        enabled.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+        caps_.displayTimingSupported = true;
+    }
 
     VkPhysicalDevice16BitStorageFeatures storage16 = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
@@ -366,7 +370,41 @@ bool VkContext::createDevice()
 
     VK_CHECK(vkCreateDevice(physicalDevice_, &ci, nullptr, &device_));
     vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
+    if (caps_.displayTimingSupported) {
+        vkGetRefreshCycleDurationGOOGLE_ = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+            vkGetDeviceProcAddr(device_, "vkGetRefreshCycleDurationGOOGLE"));
+        vkGetPastPresentationTimingGOOGLE_ = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+            vkGetDeviceProcAddr(device_, "vkGetPastPresentationTimingGOOGLE"));
+    }
     return true;
+}
+
+uint64_t VkContext::queryRefreshPeriodNs() const
+{
+    if (!vkGetRefreshCycleDurationGOOGLE_ || device_ == VK_NULL_HANDLE || swapchain_ == VK_NULL_HANDLE) {
+        return 0;
+    }
+    VkRefreshCycleDurationGOOGLE props = {};
+    if (vkGetRefreshCycleDurationGOOGLE_(device_, swapchain_, &props) != VK_SUCCESS) {
+        return 0;
+    }
+    return props.refreshDuration;
+}
+
+uint64_t VkContext::queryLastPresentTimestampNs() const
+{
+    if (!vkGetPastPresentationTimingGOOGLE_ || device_ == VK_NULL_HANDLE || swapchain_ == VK_NULL_HANDLE) {
+        return 0;
+    }
+    uint32_t count = 0;
+    if (vkGetPastPresentationTimingGOOGLE_(device_, swapchain_, &count, nullptr) != VK_SUCCESS || count == 0) {
+        return 0;
+    }
+    std::vector<VkPastPresentationTimingGOOGLE> timings(count);
+    if (vkGetPastPresentationTimingGOOGLE_(device_, swapchain_, &count, timings.data()) != VK_SUCCESS || count == 0) {
+        return 0;
+    }
+    return timings.back().actualPresentTime;
 }
 
 bool VkContext::createSwapchain()
@@ -381,6 +419,12 @@ bool VkContext::createSwapchain()
         swapchainFormat_     = VK_FORMAT_R8G8B8A8_UNORM;
         swapchainImages_     = {(VkImage)(uintptr_t)0x20, (VkImage)(uintptr_t)0x21};
         swapchainImageViews_ = {(VkImageView)(uintptr_t)0x30, (VkImageView)(uintptr_t)0x31};
+        for (size_t i = 0; i < swapchainImages_.size(); ++i) {
+            if (testSeam_->failPresentSemaphoreIndex == static_cast<int>(i)) {
+                return false;
+            }
+            presentSemaphores_.push_back((VkSemaphore)(uintptr_t)(0x200 + testSeam_->presentSemaphoreCreations++));
+        }
         return true;
     }
 #endif
@@ -448,6 +492,7 @@ bool VkContext::createSwapchain()
     swapchainImages_.resize(count);
     VK_CHECK(vkGetSwapchainImagesKHR(device_, swapchain_, &count, swapchainImages_.data()));
 
+    swapchainImages_.resize(count);
     swapchainImageViews_.assign(count, VK_NULL_HANDLE);
     for (uint32_t i = 0; i < count; ++i) {
         VkImageViewCreateInfo viewCi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -460,6 +505,20 @@ bool VkContext::createSwapchain()
         VK_CHECK(vkCreateImageView(device_, &viewCi, nullptr, &swapchainImageViews_[i]));
     }
 
+    // Present waits can outlive the submitting frame's fence.
+    presentSemaphores_.assign(swapchainImages_.size(), VK_NULL_HANDLE);
+    VkSemaphoreCreateInfo semCi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (VkSemaphore& semaphore : presentSemaphores_) {
+        VkResult result = vkCreateSemaphore(device_, &semCi, nullptr, &semaphore);
+        if (result != VK_SUCCESS) {
+            semaphore = VK_NULL_HANDLE;
+            LOGE("Failed to allocate a swapchain present semaphore (VkResult %d)", (int)result);
+            if (result == VK_ERROR_DEVICE_LOST)
+                sync_.notifyDeviceLost();
+            return false;
+        }
+    }
+
     LOGI("Swapchain: %ux%u, %u images, format %d", swapchainExtent_.width,
          swapchainExtent_.height, count, (int)swapchainFormat_);
     return true;
@@ -467,6 +526,19 @@ bool VkContext::createSwapchain()
 
 void VkContext::destroySwapchain()
 {
+    sync_.clearSwapchain();
+    for (VkSemaphore semaphore : presentSemaphores_) {
+        if (semaphore == VK_NULL_HANDLE)
+            continue;
+#if defined(FFXM_VK_CONTEXT_TESTING)
+        if (testSeam_) {
+            testSeam_->semaphoreDestructions++;
+            continue;
+        }
+#endif
+        vkDestroySemaphore(device_, semaphore, nullptr);
+    }
+    presentSemaphores_.clear();
     if (device_ != VK_NULL_HANDLE) {
         for (VkImageView view : swapchainImageViews_) {
             if (view != VK_NULL_HANDLE) {
@@ -512,7 +584,6 @@ bool VkContext::createFrameResources()
                 return false;
             }
             acquireSemaphores_[i] = (VkSemaphore)(uintptr_t)(0x70 + i);
-            releaseSemaphores_[i] = (VkSemaphore)(uintptr_t)(0x80 + i);
             if (testSeam_->failFenceIndex >= 0 && (int)i == testSeam_->failFenceIndex) {
                 return false;
             }
@@ -524,7 +595,7 @@ bool VkContext::createFrameResources()
             }
         }
         sync_.init(device_, queue_, swapchain_, swapchainImages_, commandBuffers_,
-                   acquireSemaphores_, releaseSemaphores_, inFlightFences_);
+                   acquireSemaphores_, presentSemaphores_, inFlightFences_);
         return true;
     }
 #endif
@@ -543,7 +614,6 @@ bool VkContext::createFrameResources()
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         VkSemaphoreCreateInfo semCi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VK_CHECK(vkCreateSemaphore(device_, &semCi, nullptr, &acquireSemaphores_[i]));
-        VK_CHECK(vkCreateSemaphore(device_, &semCi, nullptr, &releaseSemaphores_[i]));
 
         VkFenceCreateInfo fenceCi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         fenceCi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
@@ -568,7 +638,7 @@ bool VkContext::createFrameResources()
         }
     }
 
-    sync_.init(device_, queue_, swapchain_, swapchainImages_, commandBuffers_, acquireSemaphores_, releaseSemaphores_, inFlightFences_);
+    sync_.init(device_, queue_, swapchain_, swapchainImages_, commandBuffers_, acquireSemaphores_, presentSemaphores_, inFlightFences_);
     sync_.initStandardFunctions();
     return true;
 }
@@ -651,8 +721,10 @@ bool VkContext::recreateSwapchain(ANativeWindow*)
     destroySwapchain();
     bool ok = createSwapchain();
     if (ok) {
-        sync_.init(device_, queue_, swapchain_, swapchainImages_, commandBuffers_, acquireSemaphores_, releaseSemaphores_, inFlightFences_);
+        sync_.init(device_, queue_, swapchain_, swapchainImages_, commandBuffers_, acquireSemaphores_, presentSemaphores_, inFlightFences_);
         sync_.onSwapchainRecreated();
+    } else {
+        destroySwapchain();
     }
     return ok;
 }
@@ -727,17 +799,6 @@ void VkContext::destroy()
                 }
                 acquireSemaphores_[i] = VK_NULL_HANDLE;
             }
-            if (releaseSemaphores_[i] != VK_NULL_HANDLE) {
-#if defined(FFXM_VK_CONTEXT_TESTING)
-                if (testSeam_) {
-                    testSeam_->semaphoreDestructions++;
-                } else
-#endif
-                {
-                    vkDestroySemaphore(device_, releaseSemaphores_[i], nullptr);
-                }
-                releaseSemaphores_[i] = VK_NULL_HANDLE;
-            }
             if (inFlightFences_[i] != VK_NULL_HANDLE) {
 #if defined(FFXM_VK_CONTEXT_TESTING)
                 if (testSeam_) {
@@ -780,7 +841,6 @@ void VkContext::destroy()
     } else {
         for (uint32_t i = 0; i < kFramesInFlight; ++i) {
             acquireSemaphores_[i] = VK_NULL_HANDLE;
-            releaseSemaphores_[i] = VK_NULL_HANDLE;
             inFlightFences_[i]    = VK_NULL_HANDLE;
             commandBuffers_[i]    = VK_NULL_HANDLE;
             queryPools_[i]        = VK_NULL_HANDLE;

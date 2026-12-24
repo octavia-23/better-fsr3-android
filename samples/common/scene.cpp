@@ -191,11 +191,22 @@ bool Scene::createBlitPass(VkContext& ctx)
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments    = &ref;
 
+    // The acquire semaphore is waited at COLOR_ATTACHMENT_OUTPUT. Scope the
+    // implicit transition to COLOR_ATTACHMENT_OPTIMAL to that same stage.
+    VkSubpassDependency acquireDependency = {};
+    acquireDependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+    acquireDependency.dstSubpass = 0;
+    acquireDependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    acquireDependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    acquireDependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
     VkRenderPassCreateInfo ci = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     ci.attachmentCount = 1;
     ci.pAttachments    = &attachment;
     ci.subpassCount    = 1;
     ci.pSubpasses      = &subpass;
+    ci.dependencyCount = 1;
+    ci.pDependencies   = &acquireDependency;
     VK_CHECK(vkCreateRenderPass(ctx.device(), &ci, nullptr, &blitPass_));
 
     VkSamplerCreateInfo samplerCi = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -393,7 +404,7 @@ bool Scene::createPipelines(VkContext& ctx)
     return true;
 }
 
-bool Scene::init(VkContext& ctx, VkExtent2D renderExtent, VkExtent2D displayExtent)
+bool Scene::init(VkContext& ctx, VkExtent2D renderExtent, VkExtent2D displayExtent, VkFormat outputFormat)
 {
     device_        = ctx.device();
     renderExtent_  = renderExtent;
@@ -412,8 +423,9 @@ bool Scene::init(VkContext& ctx, VkExtent2D renderExtent, VkExtent2D displayExte
                       VK_IMAGE_ASPECT_DEPTH_BIT))
         return false;
     // Arm ASR (FSR2) writes via render-pass color attachment (or FSR3 via compute storage UAV).
-    if (!createTarget(ctx, output_, kOutputFormat, displayExtent,
-                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+    if (!createTarget(ctx, output_, outputFormat, displayExtent,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                       VK_IMAGE_ASPECT_COLOR_BIT))
         return false;
 
@@ -454,7 +466,7 @@ void Scene::barrierForUpscale(VkCommandBuffer cmd)
     imageBarrier(cmd, output_.image, VK_IMAGE_ASPECT_COLOR_BIT,
                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                  0, VK_ACCESS_SHADER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, // Wait for the previous real-frame blit.
                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 }
@@ -572,6 +584,12 @@ void Scene::recordBlitTarget(VkCommandBuffer cmd, const RenderTarget& target,
                             &blitSetAlt_, 0, nullptr);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(cmd);
+
+    // Interpolation registers this target in GENERAL on every dispatch.
+    imageBarrier(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                 VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 }
 
 // Idempotent: every handle is reset after destruction, so calling this twice

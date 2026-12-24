@@ -104,7 +104,14 @@ bool createSizedResources(App& app)
     LOGI("FSR 3.1.4 [%s]: Rendering at %ux%u, presenting at %ux%u (ratio %.2f)", qualityName,
          app.renderExtent.width, app.renderExtent.height, app.displayExtent.width, app.displayExtent.height, ratio);
 
-    if (!app.scene.init(app.ctx, app.renderExtent, app.displayExtent)) {
+    // Only the SDR presentation copy is eligible for 8-bit storage.
+    // Temporal reconstruction and its lock channel remain RGBA16F.
+    char outputProp[PROP_VALUE_MAX] = {};
+    __system_property_get("debug.fsr3.output", outputProp);
+    const bool compact = strcmp(outputProp, "rgba8") == 0;
+    const VkFormat outputFormat = compact ? VK_FORMAT_R8G8B8A8_UNORM : Scene::kOutputFormat;
+    LOGI("FSR3 presentation buffer: %s", compact ? "RGBA8" : "RGBA16F");
+    if (!app.scene.init(app.ctx, app.renderExtent, app.displayExtent, outputFormat)) {
         LOGE("Scene initialisation failed");
         return false;
     }
@@ -116,12 +123,26 @@ bool createSizedResources(App& app)
     char fgProp[PROP_VALUE_MAX] = {};
     app.frameGenEnabled = (__system_property_get("debug.fsr3.framegen", fgProp) > 0 && fgProp[0] == '1');
     if (app.frameGenEnabled) {
-        if (!app.upscaler.initFrameGen(app.ctx)) {
+        if (!app.upscaler.initFrameGen(app.ctx, app.scene.output().format)) {
             LOGW("Frame Generation init failed; falling back to upscaler-only mode");
             app.frameGenEnabled = false;
         }
     }
 
+    // endFrame runs once per presentation, including each generated frame.
+    char fps[PROP_VALUE_MAX] = {};
+    __system_property_get("debug.fsr3.fps", fps);
+    arm::SwapchainSync::PacingConfig pacing;
+    pacing.mode = arm::SwapchainSync::PacingMode::LockTo1Vsync;
+    pacing.targetFps = 120;
+    if (!strcmp(fps, "60") || !strcmp(fps, "90") || !strcmp(fps, "120")) {
+        pacing.targetFps = !strcmp(fps, "60") ? 60 : !strcmp(fps, "90") ? 90 : 120;
+        pacing.mode = arm::SwapchainSync::PacingMode::TargetFps;
+    }
+    app.ctx.sync().setPacingConfig(pacing);
+    LOGI("Presentation pacing: %s, frame generation %s",
+         pacing.mode == arm::SwapchainSync::PacingMode::TargetFps ? fps : "FIFO",
+         app.frameGenEnabled ? "on" : "off");
     app.frameIndex = 0; // Ensures next dispatch triggers clean temporal reset
     return true;
 }
@@ -196,11 +217,6 @@ bool initRendering(App& app, ANativeWindow* window)
 
     if (!createSizedResources(app))
         return false;
-
-    arm::SwapchainSync::PacingConfig pacing;
-    pacing.mode = arm::SwapchainSync::PacingMode::LockTo1Vsync;
-    pacing.targetFps = app.frameGenEnabled ? 60 : 120;
-    app.ctx.sync().setPacingConfig(pacing);
 
     app.profiler.initFromEnvironmentOrDefaults();
     app.lastTimeSeconds = nowSeconds();
@@ -326,8 +342,12 @@ void drawFrame(App& app)
         return;
     }
 
-    if (app.frameGenEnabled && app.upscaler.isFrameGenInitialized() && app.frameIndex > 0) {
-        if (app.upscaler.dispatchFrameGen(cmd, app.scene, 0.5f, false, profilingActive ? &profilingDesc : nullptr)) {
+    if (app.frameGenEnabled && app.upscaler.isFrameGenInitialized()) {
+        // A reset seeds both histories with the real image. Present it only once.
+        const bool seedHistory = app.frameIndex == 0 || !app.upscaler.hasFrameGenHistory();
+        const bool generated = app.upscaler.dispatchFrameGen(cmd, app.scene, 0.5f, seedHistory,
+                                                              profilingActive ? &profilingDesc : nullptr);
+        if (generated && !seedHistory) {
             // Slot 1: Present Interpolated Frame (t = 0.5)
             app.scene.recordBlitTarget(cmd, app.upscaler.interpolatedOutput(),
                                        app.ctx.swapchainImageView(imageIndex), app.ctx.swapchainExtent());
