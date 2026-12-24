@@ -29,6 +29,9 @@
 #include <string.h>
 #include <math.h>
 #include <array>
+#include <algorithm>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 #include <ffxm_hash.h>
 #include <wchar.h>
@@ -88,7 +91,80 @@ FfxmErrorCode           DestroyPipelineVK(FfxmInterface* backendInterface, FfxmP
 FfxmErrorCode           ScheduleGpuJobVK(FfxmInterface* backendInterface, const FfxmGpuJobDescription* job);
 FFXM_API FfxmErrorCode  ExecuteGpuJobsVK(FfxmInterface* backendInterface, FfxmCommandList commandList);
 
-static VkDeviceContext sVkDeviceContext = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+// Thread-safe per-device context registry (unordered_map guarantees pointer stability for values).
+static std::mutex s_BackendMutex;
+static std::unordered_map<VkDevice, VkDeviceContext> s_DeviceContexts;
+static VkDeviceContext s_NullDeviceContext = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+
+static constexpr VkDeviceSize FFXM_VK_ALIASING_HEAP_MIN_SIZE = 16ull * 1024ull * 1024ull; // 16 MiB
+
+struct DynamicViewKey {
+    VkImage            image;
+    VkImageViewType    viewType;
+    VkFormat           format;
+    VkImageAspectFlags aspectMask;
+    uint32_t           baseMipLevel;
+    uint32_t           levelCount;
+    uint32_t           baseArrayLayer;
+    uint32_t           layerCount;
+    VkImageUsageFlags  usageFlags;
+
+    bool operator==(const DynamicViewKey& o) const noexcept
+    {
+        return image == o.image &&
+               viewType == o.viewType &&
+               format == o.format &&
+               aspectMask == o.aspectMask &&
+               baseMipLevel == o.baseMipLevel &&
+               levelCount == o.levelCount &&
+               baseArrayLayer == o.baseArrayLayer &&
+               layerCount == o.layerCount &&
+               usageFlags == o.usageFlags;
+    }
+};
+
+struct DynamicViewKeyHash {
+    size_t operator()(const DynamicViewKey& k) const noexcept
+    {
+        auto hashCombine = [](size_t& seed, uint64_t v) {
+            seed ^= std::hash<uint64_t>{}(v) + 0x9e3779b97f4a7c15ull + (seed << 6) + (seed >> 2);
+        };
+        size_t h = 0;
+        hashCombine(h, (uint64_t)(uintptr_t)k.image);
+        hashCombine(h, (uint64_t)k.viewType);
+        hashCombine(h, (uint64_t)k.format);
+        hashCombine(h, (uint64_t)k.aspectMask);
+        hashCombine(h, ((uint64_t)k.baseMipLevel << 32) | k.levelCount);
+        hashCombine(h, ((uint64_t)k.baseArrayLayer << 32) | k.layerCount);
+        hashCombine(h, (uint64_t)k.usageFlags);
+        return h;
+    }
+};
+
+struct DynamicViewCacheEntry {
+    VkImageView imageView = VK_NULL_HANDLE;
+    bool        committed = false;
+};
+
+struct AliasingFreeRange {
+    VkDeviceSize offset;
+    VkDeviceSize size;
+};
+
+struct AliasingHeap {
+    VkDeviceMemory                 memory = VK_NULL_HANDLE;
+    VkDeviceSize                   size = 0;
+    uint32_t                       memoryTypeIndex = UINT32_MAX;
+    VkMemoryPropertyFlags          memoryProperties = 0;
+    std::vector<AliasingFreeRange> freeRanges;
+};
+
+struct BackendExtras_VK {
+    std::mutex mutex;
+    std::vector<AliasingHeap> aliasingHeaps;
+    std::unordered_map<DynamicViewKey, DynamicViewCacheEntry, DynamicViewKeyHash> imageViewCache;
+    std::vector<DynamicViewKey> pendingDynamicViews;
+};
 
 #define MAX_DESCRIPTOR_SET_LAYOUTS      (32)
 #define MAX_DESCRIPTOR_SETS             (2)
@@ -155,6 +231,9 @@ typedef struct BackendContext_VK {
         FfxmUInt32                uavViewCount;
 
         VkDeviceMemory          deviceMemory;
+        VkDeviceSize            memoryOffset;
+        VkDeviceSize            memorySize;
+        int32_t                 aliasingHeapIndex;
         VkMemoryPropertyFlags   memoryProperties;
 
         bool                    undefined;
@@ -256,6 +335,7 @@ typedef struct BackendContext_VK {
 
     VkDevice                device = nullptr;
     VkPhysicalDevice        physicalDevice = nullptr;
+    bool                    computeQuadSupported = false;
     VkFunctionTable         vkFunctionTable = {};
 
     FfxmGpuJobDescription*   pGpuJobs;
@@ -313,6 +393,9 @@ typedef struct BackendContext_VK {
     VkExtensionProperties*  extensionProperties = nullptr;
 
     FfxmVkProfilingDescription profilingDesc = {};
+
+    VkPipelineCache         pipelineCache = VK_NULL_HANDLE;
+    BackendExtras_VK*       extras = nullptr;
 
 } BackendContext_VK;
 
@@ -423,11 +506,19 @@ FFXM_API size_t ffxmGetScratchMemorySizeVK(VkPhysicalDevice physicalDevice, size
     return totalSize;
 }
 
-// Create a FfxmDevice from a VkDevice
+// Create a FfxmDevice from a VkDevice (thread-safe, multi-device safe)
 FfxmDevice ffxmGetDeviceVK(VkDeviceContext* vkDeviceContext)
 {
-    sVkDeviceContext = *vkDeviceContext;
-    return reinterpret_cast<FfxmDevice>(&sVkDeviceContext);
+    std::lock_guard<std::mutex> lock(s_BackendMutex);
+    if (!vkDeviceContext || vkDeviceContext->vkDevice == VK_NULL_HANDLE) {
+        if (vkDeviceContext) {
+            s_NullDeviceContext = *vkDeviceContext;
+        }
+        return reinterpret_cast<FfxmDevice>(&s_NullDeviceContext);
+    }
+    VkDeviceContext& entry = s_DeviceContexts[vkDeviceContext->vkDevice];
+    entry = *vkDeviceContext;
+    return reinterpret_cast<FfxmDevice>(&entry);
 }
 
 FfxmErrorCode ffxmGetInterfaceVK(
@@ -772,16 +863,152 @@ VkImageUsageFlags getVKImageUsageFlagsFromResourceUsage(FfxmResourceUsage flags)
     return ret;
 }
 
+static inline VkDeviceSize alignUpVk(VkDeviceSize val, VkDeviceSize align)
+{
+    if (align <= 1) return val;
+    VkDeviceSize rem = val % align;
+    return rem == 0 ? val : val + (align - rem);
+}
+
+static bool trySuballocateFromHeap(
+    AliasingHeap& heap,
+    VkDeviceSize size,
+    VkDeviceSize alignment,
+    VkDeviceSize* outOffset,
+    VkDeviceSize* outAllocatedSize)
+{
+    size_t bestIdx = SIZE_MAX;
+    VkDeviceSize bestWaste = UINT64_MAX;
+    VkDeviceSize bestAlignedOffset = 0;
+
+    for (size_t i = 0; i < heap.freeRanges.size(); ++i) {
+        const AliasingFreeRange& r = heap.freeRanges[i];
+        VkDeviceSize alignedOffset = alignUpVk(r.offset, alignment);
+        if (alignedOffset < r.offset) continue; // overflow guard
+        VkDeviceSize pad = alignedOffset - r.offset;
+        if (r.size >= pad && r.size - pad >= size) {
+            VkDeviceSize waste = r.size - (pad + size);
+            if (waste < bestWaste) {
+                bestWaste = waste;
+                bestIdx = i;
+                bestAlignedOffset = alignedOffset;
+            }
+        }
+    }
+
+    if (bestIdx == SIZE_MAX) return false;
+
+    const AliasingFreeRange r = heap.freeRanges[bestIdx];
+    const VkDeviceSize allocEnd = bestAlignedOffset + size;
+    const VkDeviceSize rangeEnd = r.offset + r.size;
+
+    heap.freeRanges.erase(heap.freeRanges.begin() + (ptrdiff_t)bestIdx);
+    if (bestAlignedOffset > r.offset) {
+        heap.freeRanges.push_back({ r.offset, bestAlignedOffset - r.offset });
+    }
+    if (rangeEnd > allocEnd) {
+        heap.freeRanges.push_back({ allocEnd, rangeEnd - allocEnd });
+    }
+
+    *outOffset = bestAlignedOffset;
+    *outAllocatedSize = size;
+    return true;
+}
+
+static void returnRangeToHeap(AliasingHeap& heap, VkDeviceSize offset, VkDeviceSize size)
+{
+    if (size == 0) return;
+    heap.freeRanges.push_back({ offset, size });
+    std::sort(heap.freeRanges.begin(), heap.freeRanges.end(),
+        [](const AliasingFreeRange& a, const AliasingFreeRange& b) {
+            return a.offset < b.offset;
+        });
+    size_t write = 0;
+    for (size_t read = 1; read < heap.freeRanges.size(); ++read) {
+        if (heap.freeRanges[write].offset + heap.freeRanges[write].size >= heap.freeRanges[read].offset) {
+            VkDeviceSize newEnd = std::max(
+                heap.freeRanges[write].offset + heap.freeRanges[write].size,
+                heap.freeRanges[read].offset + heap.freeRanges[read].size);
+            heap.freeRanges[write].size = newEnd - heap.freeRanges[write].offset;
+        } else {
+            ++write;
+            heap.freeRanges[write] = heap.freeRanges[read];
+        }
+    }
+    heap.freeRanges.resize(write + 1);
+}
+
 FfxmErrorCode allocateDeviceMemory(BackendContext_VK* backendContext, VkMemoryRequirements memRequirements, VkMemoryPropertyFlags requiredMemoryProperties, BackendContext_VK::Resource* backendResource)
 {
+    backendResource->memoryOffset = 0;
+    backendResource->memorySize = 0;
+    backendResource->aliasingHeapIndex = -1;
+
+    uint32_t memoryTypeIndex = findMemoryTypeIndex(backendContext->physicalDevice, memRequirements, requiredMemoryProperties, backendResource->memoryProperties);
+    if (memoryTypeIndex == UINT32_MAX) {
+        return FFXM_ERROR_BACKEND_API_ERROR;
+    }
+
+    const bool canSuballocate =
+        backendContext->extras != nullptr &&
+        (backendResource->resourceDescription.flags & FFXM_RESOURCE_FLAGS_ALIASABLE) != 0 &&
+        (requiredMemoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0 &&
+        memRequirements.size > 0;
+
+    if (canSuballocate) {
+        std::lock_guard<std::mutex> lock(backendContext->extras->mutex);
+        VkDeviceSize alignment = memRequirements.alignment > 0 ? memRequirements.alignment : 1;
+
+        for (size_t h = 0; h < backendContext->extras->aliasingHeaps.size(); ++h) {
+            AliasingHeap& heap = backendContext->extras->aliasingHeaps[h];
+            if (heap.memoryTypeIndex != memoryTypeIndex) continue;
+            VkDeviceSize offset = 0;
+            VkDeviceSize allocSize = 0;
+            if (trySuballocateFromHeap(heap, memRequirements.size, alignment, &offset, &allocSize)) {
+                backendResource->deviceMemory = heap.memory;
+                backendResource->memoryOffset = offset;
+                backendResource->memorySize = allocSize;
+                backendResource->memoryProperties = heap.memoryProperties;
+                backendResource->aliasingHeapIndex = static_cast<int32_t>(h);
+                return FFXM_OK;
+            }
+        }
+
+        const VkDeviceSize heapSize = std::max(FFXM_VK_ALIASING_HEAP_MIN_SIZE, alignUpVk(memRequirements.size, alignment));
+        VkMemoryAllocateInfo heapAllocInfo{};
+        heapAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        heapAllocInfo.allocationSize = heapSize;
+        heapAllocInfo.memoryTypeIndex = memoryTypeIndex;
+
+        VkDeviceMemory newMem = VK_NULL_HANDLE;
+        VkResult heapRes = backendContext->vkFunctionTable.vkAllocateMemory(backendContext->device, &heapAllocInfo, nullptr, &newMem);
+        if (heapRes == VK_SUCCESS) {
+            AliasingHeap heap;
+            heap.memory = newMem;
+            heap.size = heapSize;
+            heap.memoryTypeIndex = memoryTypeIndex;
+            heap.memoryProperties = backendResource->memoryProperties;
+            heap.freeRanges.push_back({ 0, heapSize });
+
+            VkDeviceSize offset = 0;
+            VkDeviceSize allocSize = 0;
+            if (trySuballocateFromHeap(heap, memRequirements.size, alignment, &offset, &allocSize)) {
+                int32_t heapIdx = static_cast<int32_t>(backendContext->extras->aliasingHeaps.size());
+                backendContext->extras->aliasingHeaps.push_back(std::move(heap));
+                backendResource->deviceMemory = newMem;
+                backendResource->memoryOffset = offset;
+                backendResource->memorySize = allocSize;
+                backendResource->aliasingHeapIndex = heapIdx;
+                return FFXM_OK;
+            }
+            backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, newMem, nullptr);
+        }
+    }
+
     VkMemoryAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocInfo.allocationSize = memRequirements.size;
-    allocInfo.memoryTypeIndex = findMemoryTypeIndex(backendContext->physicalDevice, memRequirements, requiredMemoryProperties, backendResource->memoryProperties);
-
-    if (allocInfo.memoryTypeIndex == UINT32_MAX) {
-        return FFXM_ERROR_BACKEND_API_ERROR;
-    }
+    allocInfo.memoryTypeIndex = memoryTypeIndex;
 
     VkResult result = backendContext->vkFunctionTable.vkAllocateMemory(backendContext->device, &allocInfo, nullptr, &backendResource->deviceMemory);
 
@@ -795,7 +1022,30 @@ FfxmErrorCode allocateDeviceMemory(BackendContext_VK* backendContext, VkMemoryRe
         }
     }
 
+    backendResource->memoryOffset = 0;
+    backendResource->memorySize = memRequirements.size;
+    backendResource->aliasingHeapIndex = -1;
     return FFXM_OK;
+}
+
+static void freeDeviceMemory(BackendContext_VK* backendContext, BackendContext_VK::Resource* backendResource)
+{
+    if (!backendResource->deviceMemory) return;
+
+    if (backendResource->aliasingHeapIndex >= 0 && backendContext->extras != nullptr) {
+        std::lock_guard<std::mutex> lock(backendContext->extras->mutex);
+        size_t idx = static_cast<size_t>(backendResource->aliasingHeapIndex);
+        if (idx < backendContext->extras->aliasingHeaps.size()) {
+            returnRangeToHeap(backendContext->extras->aliasingHeaps[idx], backendResource->memoryOffset, backendResource->memorySize);
+        }
+    } else {
+        backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, backendResource->deviceMemory, nullptr);
+    }
+
+    backendResource->deviceMemory = VK_NULL_HANDLE;
+    backendResource->memoryOffset = 0;
+    backendResource->memorySize = 0;
+    backendResource->aliasingHeapIndex = -1;
 }
 
 void setVKObjectName(BackendContext_VK::VKFunctionTable& vkFunctionTable, VkDevice device, VkObjectType objectType, uint64_t object, char* name)
@@ -817,16 +1067,43 @@ FfxmUInt32 getDynamicResourceViewsStartIndex(FfxmUInt32 effectContextId, FfxmUIn
     return (effectContextId * FFXM_MAX_QUEUED_FRAMES * FFXM_MAX_RESOURCE_COUNT * 2) + (frameIndex * FFXM_MAX_RESOURCE_COUNT * 2) + (FFXM_MAX_RESOURCE_COUNT * 2) - 1;
 }
 
+static void clearImageViewCache(BackendContext_VK* backendContext, VkImage filterImage)
+{
+    if (!backendContext->extras) return;
+    std::lock_guard<std::mutex> lock(backendContext->extras->mutex);
+    auto& cache = backendContext->extras->imageViewCache;
+    for (auto it = cache.begin(); it != cache.end(); ) {
+        if (filterImage == VK_NULL_HANDLE || it->first.image == filterImage) {
+            if (it->second.imageView != VK_NULL_HANDLE && backendContext->vkFunctionTable.vkDestroyImageView) {
+                backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, it->second.imageView, VK_NULL_HANDLE);
+            }
+            it = cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (filterImage == VK_NULL_HANDLE) {
+        backendContext->extras->pendingDynamicViews.clear();
+    } else {
+        auto& pending = backendContext->extras->pendingDynamicViews;
+        pending.erase(std::remove_if(pending.begin(), pending.end(),
+            [filterImage](const DynamicViewKey& k) { return k.image == filterImage; }), pending.end());
+    }
+}
+
 void destroyDynamicViews(BackendContext_VK* backendContext, FfxmUInt32 effectContextId, FfxmUInt32 frameIndex)
 {
     BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[effectContextId];
 
-    // Release image views for dynamic resources
+    // Release dynamic view slots; cached image views remain owned by extras->imageViewCache
+    // and are destroyed on cache invalidation or final backend teardown.
     const FfxmUInt32 dynamicResourceViewIndexStart = getDynamicResourceViewsStartIndex(effectContextId, frameIndex);
     for (FfxmUInt32 dynamicViewIndex = effectContext.nextDynamicResourceView[frameIndex] + 1; dynamicViewIndex <= dynamicResourceViewIndexStart;
          ++dynamicViewIndex)
     {
-        backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[dynamicViewIndex].imageView, VK_NULL_HANDLE);
+        if (!backendContext->extras && backendContext->pResourceViews[dynamicViewIndex].imageView != VK_NULL_HANDLE) {
+            backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[dynamicViewIndex].imageView, VK_NULL_HANDLE);
+        }
         backendContext->pResourceViews[dynamicViewIndex].imageView = VK_NULL_HANDLE;
     }
     effectContext.nextDynamicResourceView[frameIndex] = dynamicResourceViewIndexStart;
@@ -839,15 +1116,31 @@ void reclaimDynamicViewsForCurrentDispatch(BackendContext_VK* backendContext, Ff
     const FfxmUInt32 startView = effectContext.dispatchStartDynamicResourceView;
     const FfxmUInt32 currentNext = effectContext.nextDynamicResourceView[frameIndex];
 
+    if (backendContext->extras) {
+        // Transaction rollback: destroy & evict any cache entries newly created during this failed dispatch.
+        std::lock_guard<std::mutex> lock(backendContext->extras->mutex);
+        auto& cache = backendContext->extras->imageViewCache;
+        for (const DynamicViewKey& key : backendContext->extras->pendingDynamicViews) {
+            auto it = cache.find(key);
+            if (it != cache.end() && !it->second.committed) {
+                if (it->second.imageView != VK_NULL_HANDLE) {
+                    backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, it->second.imageView, VK_NULL_HANDLE);
+                }
+                cache.erase(it);
+            }
+        }
+        backendContext->extras->pendingDynamicViews.clear();
+    }
+
     if (startView >= currentNext)
     {
         for (FfxmUInt32 dynamicViewIndex = currentNext + 1; dynamicViewIndex <= startView; ++dynamicViewIndex)
         {
-            if (backendContext->pResourceViews[dynamicViewIndex].imageView != VK_NULL_HANDLE)
+            if (!backendContext->extras && backendContext->pResourceViews[dynamicViewIndex].imageView != VK_NULL_HANDLE)
             {
                 backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[dynamicViewIndex].imageView, VK_NULL_HANDLE);
-                backendContext->pResourceViews[dynamicViewIndex].imageView = VK_NULL_HANDLE;
             }
+            backendContext->pResourceViews[dynamicViewIndex].imageView = VK_NULL_HANDLE;
         }
     }
     effectContext.nextDynamicResourceView[frameIndex] = startView;
@@ -923,18 +1216,20 @@ VkPipelineStageFlags getVKPipelineStageFlagsFromResourceState(FfxmResourceStates
     }
 }
 
-VkImageLayout getVKImageLayoutFromResourceState(FfxmResourceStates state)
+VkImageLayout getVKImageLayoutFromResourceState(FfxmResourceStates state, FfxmResourceUsage usage)
 {
     switch (state) {
 
     case(FFXM_RESOURCE_STATE_GENERIC_READ):
-        return VK_IMAGE_LAYOUT_GENERAL;
+        return usage & FFXM_RESOURCE_USAGE_DEPTHTARGET
+            ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     case(FFXM_RESOURCE_STATE_UNORDERED_ACCESS):
         return VK_IMAGE_LAYOUT_GENERAL;
     case(FFXM_RESOURCE_STATE_COMPUTE_READ):
     case(FFXM_RESOURCE_STATE_PIXEL_COMPUTE_READ):
     case(FFXM_RESOURCE_STATE_PIXEL_READ):
-        return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        return usage & FFXM_RESOURCE_USAGE_DEPTHTARGET
+            ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     case(FFXM_RESOURCE_STATE_PIXEL_WRITE):
         return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     case FFXM_RESOURCE_STATE_COPY_SRC:
@@ -990,7 +1285,10 @@ void addBarrier(BackendContext_VK* backendContext, FfxmResourceInternal* resourc
 
     BackendContext_VK::Resource& ffxmResource = backendContext->pResources[resource->internalIndex];
 
-    if(ffxmResource.currentState == newState && !ffxmResource.undefined)
+    // Consecutive transfer writes still need a dependency when the layout
+    // stays unchanged, such as an initialization upload followed by a clear.
+    if (ffxmResource.currentState == newState && !ffxmResource.undefined &&
+        newState != FFXM_RESOURCE_STATE_COPY_DEST)
     {
         return;
     }
@@ -1037,8 +1335,9 @@ void addBarrier(BackendContext_VK* backendContext, FfxmResourceInternal* resourc
         barrier->pNext = nullptr;
         barrier->srcAccessMask = getVKAccessFlagsFromResourceState(curState);
         barrier->dstAccessMask = getVKAccessFlagsFromResourceState(newState);
-        barrier->oldLayout = ffxmResource.undefined ? VK_IMAGE_LAYOUT_UNDEFINED : ffxmResource.resourceDescription.usage & FFXM_RESOURCE_USAGE_DEPTHTARGET ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : getVKImageLayoutFromResourceState(curState);
-        barrier->newLayout = ffxmResource.resourceDescription.usage & FFXM_RESOURCE_USAGE_DEPTHTARGET ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : getVKImageLayoutFromResourceState(newState);
+        const FfxmResourceUsage usage = ffxmResource.resourceDescription.usage;
+        barrier->oldLayout = ffxmResource.undefined ? VK_IMAGE_LAYOUT_UNDEFINED : getVKImageLayoutFromResourceState(curState, usage);
+        barrier->newLayout = getVKImageLayoutFromResourceState(newState, usage);
         barrier->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier->image = vkResource;
@@ -1096,6 +1395,8 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
 
         // clear out mem prior to initializing
         memset(backendContext, 0, sizeof(BackendContext_VK));
+        backendContext->pipelineCache = vkDeviceContext->pipelineCache;
+        backendContext->extras = new BackendExtras_VK();
 
         // Map all of our pointers with checked arithmetic
         size_t gpuJobDescArraySize = 0;
@@ -1186,6 +1487,16 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
 
         if (vkDeviceContext->vkPhysicalDevice != VK_NULL_HANDLE) {
             backendContext->physicalDevice = vkDeviceContext->vkPhysicalDevice;
+            // Query once per backend. Subgroup width alone does not imply quad operations.
+            VkPhysicalDeviceSubgroupProperties subgroup = {};
+            subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+            VkPhysicalDeviceProperties2 properties = {};
+            properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            properties.pNext = &subgroup;
+            vkGetPhysicalDeviceProperties2(backendContext->physicalDevice, &properties);
+            backendContext->computeQuadSupported =
+                subgroup.subgroupSize >= 4 && (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);
         }
 
 #ifdef FFXM_VKLOADER_VOLK
@@ -1448,6 +1759,7 @@ FfxmErrorCode GetDeviceCapabilitiesVK(FfxmInterface* backendInterface, FfxmDevic
     deviceCapabilities->waveLaneCountMax = 32;
     deviceCapabilities->fp16Supported = false;
     deviceCapabilities->raytracingSupported = false;
+    deviceCapabilities->computeQuadSupported = backendContext->computeQuadSupported;
 
     // check if extensions are enabled
 
@@ -1547,6 +1859,21 @@ FfxmErrorCode DestroyBackendContextVK(FfxmInterface* backendInterface, FfxmUInt3
         backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, backendContext->ringBufferMemory, VK_NULL_HANDLE);
         backendContext->ringBufferMemory = VK_NULL_HANDLE;
 
+        // Clear dynamic image view cache and free aliasing heaps
+        if (backendContext->extras) {
+            clearImageViewCache(backendContext, VK_NULL_HANDLE);
+            for (AliasingHeap& heap : backendContext->extras->aliasingHeaps) {
+                if (heap.memory != VK_NULL_HANDLE) {
+                    backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, heap.memory, VK_NULL_HANDLE);
+                    heap.memory = VK_NULL_HANDLE;
+                }
+            }
+            backendContext->extras->aliasingHeaps.clear();
+            delete backendContext->extras;
+            backendContext->extras = nullptr;
+        }
+        backendContext->pipelineCache = VK_NULL_HANDLE;
+
         if (backendContext->device != VK_NULL_HANDLE)
             backendContext->device = VK_NULL_HANDLE;
     }
@@ -1634,10 +1961,7 @@ FfxmErrorCode CreateResourceVK(
                 backendContext->vkFunctionTable.vkDestroyBuffer(backendContext->device, backendResource->bufferResource, nullptr);
                 backendResource->bufferResource = VK_NULL_HANDLE;
             }
-            if (backendResource->deviceMemory != VK_NULL_HANDLE) {
-                backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, backendResource->deviceMemory, nullptr);
-                backendResource->deviceMemory = VK_NULL_HANDLE;
-            }
+            freeDeviceMemory(backendContext, backendResource);
             --effectContext.nextStaticResource;
             outResource->internalIndex = -1;
         };
@@ -1649,7 +1973,7 @@ FfxmErrorCode CreateResourceVK(
             return errorCode;
         }
 
-        if (backendContext->vkFunctionTable.vkBindBufferMemory(backendContext->device, backendResource->bufferResource, backendResource->deviceMemory, 0) != VK_SUCCESS) {
+        if (backendContext->vkFunctionTable.vkBindBufferMemory(backendContext->device, backendResource->bufferResource, backendResource->deviceMemory, backendResource->memoryOffset) != VK_SUCCESS) {
             rollbackBuffer();
             return FFXM_ERROR_BACKEND_API_ERROR;
         }
@@ -1717,10 +2041,7 @@ FfxmErrorCode CreateResourceVK(
                 backendContext->vkFunctionTable.vkDestroyImage(backendContext->device, backendResource->imageResource, nullptr);
                 backendResource->imageResource = VK_NULL_HANDLE;
             }
-            if (backendResource->deviceMemory != VK_NULL_HANDLE) {
-                backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, backendResource->deviceMemory, nullptr);
-                backendResource->deviceMemory = VK_NULL_HANDLE;
-            }
+            freeDeviceMemory(backendContext, backendResource);
             --effectContext.nextStaticResource;
             outResource->internalIndex = -1;
         };
@@ -1746,7 +2067,7 @@ FfxmErrorCode CreateResourceVK(
             return errorCode;
         }
 
-        VkResult bindRes = backendContext->vkFunctionTable.vkBindImageMemory(backendContext->device, backendResource->imageResource, backendResource->deviceMemory, 0);
+        VkResult bindRes = backendContext->vkFunctionTable.vkBindImageMemory(backendContext->device, backendResource->imageResource, backendResource->deviceMemory, backendResource->memoryOffset);
         if (bindRes != VK_SUCCESS) {
             FFXM_VK_LOGE("vkBindImageMemory failed: %d", (int)bindRes);
             rollbackImage();
@@ -1942,11 +2263,7 @@ FfxmErrorCode DestroyResourceVK(FfxmInterface* backendInterface, FfxmResourceInt
              }
          }
 
-         if (backgroundResource.deviceMemory)
-         {
-             backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, backgroundResource.deviceMemory, nullptr);
-             backgroundResource.deviceMemory = VK_NULL_HANDLE;
-         }
+         freeDeviceMemory(backendContext, &backgroundResource);
      }
 
     return FFXM_OK;
@@ -2108,7 +2425,40 @@ FfxmErrorCode RegisterResourceVK(
         VkImageViewUsageCreateInfo imageViewUsageCreateInfo = {};
         addMutableViewForSRV(imageViewCreateInfo, imageViewUsageCreateInfo, backendResource->resourceDescription);
 
-        if (backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &imageViewCreateInfo, NULL, &backendContext->pResourceViews[backendResource->srvViewIndex].imageView) != VK_SUCCESS) {
+        auto acquireCachedDynamicView = [&](const VkImageViewCreateInfo& ci, VkImageView* outView) -> VkResult {
+            VkImageUsageFlags usageFlags = 0;
+            if (ci.pNext == &imageViewUsageCreateInfo) {
+                usageFlags = imageViewUsageCreateInfo.usage;
+            }
+            if (backendContext->extras) {
+                DynamicViewKey key = {
+                    ci.image,
+                    ci.viewType,
+                    ci.format,
+                    ci.subresourceRange.aspectMask,
+                    ci.subresourceRange.baseMipLevel,
+                    ci.subresourceRange.levelCount,
+                    ci.subresourceRange.baseArrayLayer,
+                    ci.subresourceRange.layerCount,
+                    usageFlags
+                };
+                std::lock_guard<std::mutex> lock(backendContext->extras->mutex);
+                auto it = backendContext->extras->imageViewCache.find(key);
+                if (it != backendContext->extras->imageViewCache.end()) {
+                    *outView = it->second.imageView;
+                    return VK_SUCCESS;
+                }
+                VkResult res = backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &ci, NULL, outView);
+                if (res == VK_SUCCESS) {
+                    backendContext->extras->imageViewCache.emplace(key, DynamicViewCacheEntry{ *outView, false });
+                    backendContext->extras->pendingDynamicViews.push_back(key);
+                }
+                return res;
+            }
+            return backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &ci, NULL, outView);
+        };
+
+        if (acquireCachedDynamicView(imageViewCreateInfo, &backendContext->pResourceViews[backendResource->srvViewIndex].imageView) != VK_SUCCESS) {
             backendContext->pResourceViews[backendResource->srvViewIndex].imageView = VK_NULL_HANDLE;
             abortDynamicResourceRegistration(backendContext, effectContextId);
             backendResource->srvViewIndex = -1;
@@ -2145,14 +2495,8 @@ FfxmErrorCode RegisterResourceVK(
                 imageViewCreateInfo.subresourceRange.baseMipLevel = mip;
                 backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView = VK_NULL_HANDLE;
 
-                if (backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &imageViewCreateInfo, NULL, &backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView) != VK_SUCCESS) {
+                if (acquireCachedDynamicView(imageViewCreateInfo, &backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView) != VK_SUCCESS) {
                     backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView = VK_NULL_HANDLE;
-                    for (FfxmUInt32 m = 0; m < mip; ++m) {
-                        if (backendContext->pResourceViews[backendResource->uavViewIndex + m].imageView != VK_NULL_HANDLE) {
-                            backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[backendResource->uavViewIndex + m].imageView, VK_NULL_HANDLE);
-                            backendContext->pResourceViews[backendResource->uavViewIndex + m].imageView = VK_NULL_HANDLE;
-                        }
-                    }
                     abortDynamicResourceRegistration(backendContext, effectContextId);
                     backendResource->srvViewIndex = -1;
                     backendResource->uavViewIndex = -1;
@@ -2241,7 +2585,19 @@ FfxmErrorCode UnregisterResourcesVK(FfxmInterface* backendInterface, FfxmCommand
 
         flushBarriers(backendContext, pCmdList);
 
-        // destroy the views of the next frame
+        // Commit any newly created dynamic views into the cache for reuse on subsequent frames
+        if (backendContext->extras) {
+            std::lock_guard<std::mutex> lock(backendContext->extras->mutex);
+            for (const DynamicViewKey& key : backendContext->extras->pendingDynamicViews) {
+                auto it = backendContext->extras->imageViewCache.find(key);
+                if (it != backendContext->extras->imageViewCache.end()) {
+                    it->second.committed = true;
+                }
+            }
+            backendContext->extras->pendingDynamicViews.clear();
+        }
+
+        // recycle the view slots of the next frame
         if (effectContext.isEndOfUpscaler)
         {
             effectContext.frameIndex = (effectContext.frameIndex + 1) % FFXM_MAX_QUEUED_FRAMES;
@@ -2664,7 +3020,7 @@ FfxmErrorCode CreateComputePipelineVK(FfxmInterface* backendInterface,
     pipelineCreateInfo.layout = pPipelineLayout->pipelineLayout;
 
     VkPipeline computePipeline = VK_NULL_HANDLE;
-    VkResult cpRes = backendContext->vkFunctionTable.vkCreateComputePipelines(backendContext->device, VK_NULL_HANDLE, 1, &pipelineCreateInfo, nullptr, &computePipeline);
+    VkResult cpRes = backendContext->vkFunctionTable.vkCreateComputePipelines(backendContext->device, backendContext->pipelineCache, 1, &pipelineCreateInfo, nullptr, &computePipeline);
     if (cpRes != VK_SUCCESS) {
         FFXM_VK_LOGE("vkCreateComputePipelines failed: %d, pass %d, isWave64=%d", (int)cpRes, (int)pass, (int)isWave64);
         cleanupPartialComputePipeline(shaderModule);
@@ -3371,7 +3727,7 @@ FfxmErrorCode getOrCreateGraphicsPipeline(BackendContext_VK* backendContext, Ffx
         backendContext->vkFunctionTable.vkDestroyPipeline(backendContext->device, pipelineLayout->graphicsPipeline[pipelineLayout->graphicsPipelineIndex].handle, VK_NULL_HANDLE);
     }
 
-    if (backendContext->vkFunctionTable.vkCreateGraphicsPipelines(backendContext->device, VK_NULL_HANDLE, 1, &pipelineCreateInfo, nullptr, &pipelineLayout->graphicsPipeline[pipelineLayout->graphicsPipelineIndex].handle) != VK_SUCCESS)
+    if (backendContext->vkFunctionTable.vkCreateGraphicsPipelines(backendContext->device, backendContext->pipelineCache, 1, &pipelineCreateInfo, nullptr, &pipelineLayout->graphicsPipeline[pipelineLayout->graphicsPipelineIndex].handle) != VK_SUCCESS)
     {
         return FFXM_ERROR_BACKEND_API_ERROR;
     }
@@ -3621,10 +3977,12 @@ static FfxmErrorCode executeGpuJobCompute(BackendContext_VK* backendContext, Ffx
 
             const int32_t resourceIndex = job->computeJobDescriptor.srvTextures[currentPipelineSrvIndex + i].internalIndex;
             FFXM_RETURN_ON_ERROR(resourceIndex >= 0 && (FfxmUInt32)resourceIndex < s_MaxEffectContexts * FFXM_MAX_RESOURCE_COUNT, FFXM_ERROR_OUT_OF_RANGE);
-            const FfxmUInt32 srvViewIndex  = backendContext->pResources[resourceIndex].srvViewIndex;
+            const auto& resource = backendContext->pResources[resourceIndex];
+            const FfxmUInt32 srvViewIndex = resource.srvViewIndex;
 
             imageDescriptorInfos[imageDescriptorIndex]             = {};
-            imageDescriptorInfos[imageDescriptorIndex].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            imageDescriptorInfos[imageDescriptorIndex].imageLayout =
+                getVKImageLayoutFromResourceState(resource.currentState, resource.resourceDescription.usage);
             imageDescriptorInfos[imageDescriptorIndex].imageView   = backendContext->pResourceViews[srvViewIndex].imageView;
         }
     }
@@ -3836,7 +4194,9 @@ static FfxmErrorCode executeGpuJobFragment(BackendContext_VK* backendContext, Ff
             const FfxmUInt32 srvViewIndex  = backendContext->pResources[resourceIndex].srvViewIndex;
 
             imageDescriptorInfos[imageDescriptorIndex]             = {};
-            imageDescriptorInfos[imageDescriptorIndex].imageLayout = backendContext->pResources[resourceIndex].resourceDescription.usage & FFXM_RESOURCE_USAGE_DEPTHTARGET ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : getVKImageLayoutFromResourceState(backendContext->pResources[resourceIndex].currentState);
+            const auto& resource = backendContext->pResources[resourceIndex];
+            imageDescriptorInfos[imageDescriptorIndex].imageLayout =
+                getVKImageLayoutFromResourceState(resource.currentState, resource.resourceDescription.usage);
             imageDescriptorInfos[imageDescriptorIndex].imageView   = backendContext->pResourceViews[srvViewIndex].imageView;
         }
     }
@@ -4100,10 +4460,29 @@ static FfxmErrorCode executeGpuJobClearFloat(BackendContext_VK* backendContext, 
 
         VkClearColorValue clearColorValue = {};
 
-        clearColorValue.float32[0] = job->clearJobDescriptor.color[0];
-        clearColorValue.float32[1] = job->clearJobDescriptor.color[1];
-        clearColorValue.float32[2] = job->clearJobDescriptor.color[2];
-        clearColorValue.float32[3] = job->clearJobDescriptor.color[3];
+        switch (ffxmResource.resourceDescription.format)
+        {
+        case FFXM_SURFACE_FORMAT_R32_UINT:
+            // FSR stores reconstructed depth with floatBitsToUint and atomicMin/Max.
+            // Preserve 1.0f as 0x3f800000. The SPD and scene counters clear to +0.
+            memcpy(clearColorValue.uint32, job->clearJobDescriptor.color, sizeof(clearColorValue.uint32));
+            break;
+        case FFXM_SURFACE_FORMAT_R32G32B32A32_UINT:
+        case FFXM_SURFACE_FORMAT_R8_UINT:
+        case FFXM_SURFACE_FORMAT_R16G16_UINT:
+        case FFXM_SURFACE_FORMAT_R16_UINT:
+            clearColorValue.uint32[0] = (FfxmUInt32)job->clearJobDescriptor.color[0];
+            clearColorValue.uint32[1] = (FfxmUInt32)job->clearJobDescriptor.color[1];
+            clearColorValue.uint32[2] = (FfxmUInt32)job->clearJobDescriptor.color[2];
+            clearColorValue.uint32[3] = (FfxmUInt32)job->clearJobDescriptor.color[3];
+            break;
+        default:
+            clearColorValue.float32[0] = job->clearJobDescriptor.color[0];
+            clearColorValue.float32[1] = job->clearJobDescriptor.color[1];
+            clearColorValue.float32[2] = job->clearJobDescriptor.color[2];
+            clearColorValue.float32[3] = job->clearJobDescriptor.color[3];
+            break;
+        }
 
         VkImageSubresourceRange range;
         range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -4555,6 +4934,7 @@ FFXM_API FfxmErrorCode ffxmTestSetupBackendContextVK(
     BackendContext_VK* backendContext = reinterpret_cast<BackendContext_VK*>(scratchBuffer);
     if (!s_BackendRefCount) {
         memset(backendContext, 0, sizeof(BackendContext_VK));
+        backendContext->extras = new BackendExtras_VK();
 
         size_t gpuJobDescArraySize = 0;
         size_t resourceViewArraySize = 0;
@@ -4662,14 +5042,86 @@ FFXM_API void ffxmTestSetResourceStateVK(
     backendContext->pResources[resourceIndex].committedUndefined = undefined;
 }
 
+FFXM_API FfxmErrorCode ffxmSetPipelineCacheVK(
+    FfxmInterface* backendInterface,
+    VkPipelineCache pipelineCache)
+{
+    FFXM_RETURN_ON_ERROR(backendInterface != nullptr && backendInterface->scratchBuffer != nullptr, FFXM_ERROR_INVALID_POINTER);
+    BackendContext_VK* backendContext = reinterpret_cast<BackendContext_VK*>(backendInterface->scratchBuffer);
+    backendContext->pipelineCache = pipelineCache;
+    return FFXM_OK;
+}
+
+FFXM_API VkPipelineCache ffxmGetPipelineCacheVK(
+    const FfxmInterface* backendInterface)
+{
+    if (!backendInterface || !backendInterface->scratchBuffer) {
+        return VK_NULL_HANDLE;
+    }
+    const BackendContext_VK* backendContext = reinterpret_cast<const BackendContext_VK*>(backendInterface->scratchBuffer);
+    return backendContext->pipelineCache;
+}
+
+FFXM_API void ffxmInvalidateImageViewCacheVK(
+    FfxmInterface* backendInterface,
+    VkImage image)
+{
+    if (!backendInterface || !backendInterface->scratchBuffer) {
+        return;
+    }
+    BackendContext_VK* backendContext = reinterpret_cast<BackendContext_VK*>(backendInterface->scratchBuffer);
+    clearImageViewCache(backendContext, image);
+}
+
 FFXM_API void ffxmTestResetBackendRefCountVK()
 {
+    std::lock_guard<std::mutex> lock(s_BackendMutex);
     s_BackendRefCount = 0;
     s_MaxEffectContexts = 0;
     s_TestJobExecutionHook = nullptr;
     s_TestCreateImageViewHook = nullptr;
     s_TestDestroyImageViewHook = nullptr;
     s_TestWriteTimestampHook = nullptr;
+}
+
+FFXM_API void ffxmTestGetAliasingStatsVK(
+    FfxmInterface* backendInterface,
+    FfxmUInt32* outHeapCount,
+    FfxmUInt32* outFreeRangeCount,
+    FfxmUInt64* outTotalHeapBytes,
+    FfxmUInt64* outTotalFreeBytes)
+{
+    if (outHeapCount) *outHeapCount = 0;
+    if (outFreeRangeCount) *outFreeRangeCount = 0;
+    if (outTotalHeapBytes) *outTotalHeapBytes = 0;
+    if (outTotalFreeBytes) *outTotalFreeBytes = 0;
+    if (!backendInterface || !backendInterface->scratchBuffer) return;
+    BackendContext_VK* backendContext = reinterpret_cast<BackendContext_VK*>(backendInterface->scratchBuffer);
+    if (!backendContext->extras) return;
+    std::lock_guard<std::mutex> lock(backendContext->extras->mutex);
+    if (outHeapCount) *outHeapCount = static_cast<FfxmUInt32>(backendContext->extras->aliasingHeaps.size());
+    FfxmUInt32 ranges = 0;
+    FfxmUInt64 totalBytes = 0;
+    FfxmUInt64 freeBytes = 0;
+    for (const AliasingHeap& h : backendContext->extras->aliasingHeaps) {
+        ranges += static_cast<FfxmUInt32>(h.freeRanges.size());
+        totalBytes += h.size;
+        for (const AliasingFreeRange& r : h.freeRanges) {
+            freeBytes += r.size;
+        }
+    }
+    if (outFreeRangeCount) *outFreeRangeCount = ranges;
+    if (outTotalHeapBytes) *outTotalHeapBytes = totalBytes;
+    if (outTotalFreeBytes) *outTotalFreeBytes = freeBytes;
+}
+
+FFXM_API FfxmUInt32 ffxmTestGetImageViewCacheSizeVK(FfxmInterface* backendInterface)
+{
+    if (!backendInterface || !backendInterface->scratchBuffer) return 0;
+    BackendContext_VK* backendContext = reinterpret_cast<BackendContext_VK*>(backendInterface->scratchBuffer);
+    if (!backendContext->extras) return 0;
+    std::lock_guard<std::mutex> lock(backendContext->extras->mutex);
+    return static_cast<FfxmUInt32>(backendContext->extras->imageViewCache.size());
 }
 
 FFXM_API void* ffxmTestGetPipelineLayoutVK(FfxmInterface* backendInterface, FfxmUInt32 pipelineIndex)

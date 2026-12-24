@@ -71,6 +71,7 @@ typedef struct VkDeviceContext {
     VkDevice                vkDevice;           /// The Vulkan device
     VkPhysicalDevice        vkPhysicalDevice;   /// The Vulkan physical device
     PFN_vkGetDeviceProcAddr vkDeviceProcAddr;   /// The device's function address table
+    VkPipelineCache         pipelineCache;      /// Optional caller-owned pipeline cache (may be VK_NULL_HANDLE)
 } VkDeviceContext;
 
 /// Create a <c><i>FfxmDevice</i></c> from a <c><i>VkDevice</i></c>.
@@ -173,6 +174,22 @@ FFXM_API FfxmErrorCode ffxmGetProfilingDescriptionVK(
     const FfxmInterface* backendInterface,
     FfxmVkProfilingDescription* outProfilingDesc);
 
+/// Attach or replace the optional caller-owned VkPipelineCache used for pipeline creation.
+/// The caller retains ownership and must keep the cache alive while pipelines are created.
+FFXM_API FfxmErrorCode ffxmSetPipelineCacheVK(
+    FfxmInterface* backendInterface,
+    VkPipelineCache pipelineCache);
+
+/// Return the currently configured VkPipelineCache on the Vulkan backend context (or VK_NULL_HANDLE).
+FFXM_API VkPipelineCache ffxmGetPipelineCacheVK(
+    const FfxmInterface* backendInterface);
+
+/// Invalidate cached dynamic VkImageView objects for a specific VkImage, or all cached views
+/// when image is VK_NULL_HANDLE (for example, on swapchain teardown/recreation).
+FFXM_API void ffxmInvalidateImageViewCacheVK(
+    FfxmInterface* backendInterface,
+    VkImage image);
+
 #if defined(FFXM_ENABLE_TEST_HOOKS)
 // Test inspection and injection helpers (gated for testing only)
 typedef FfxmErrorCode (*FfxmTestJobExecutionHook)(FfxmUInt32 jobIndex, const FfxmGpuJobDescription* job);
@@ -209,6 +226,13 @@ FFXM_API void ffxmTestConfigurePipelineLayoutVK(
     FfxmPass pass,
     const wchar_t* name);
 FFXM_API void ffxmTestResetBackendRefCountVK();
+FFXM_API void ffxmTestGetAliasingStatsVK(
+    FfxmInterface* backendInterface,
+    FfxmUInt32* outHeapCount,
+    FfxmUInt32* outFreeRangeCount,
+    FfxmUInt64* outTotalHeapBytes,
+    FfxmUInt64* outTotalFreeBytes);
+FFXM_API FfxmUInt32 ffxmTestGetImageViewCacheSizeVK(FfxmInterface* backendInterface);
 #endif // FFXM_ENABLE_TEST_HOOKS
 
 #if defined(__cplusplus)

@@ -164,6 +164,7 @@ else()
 endif()
 
 add_library(Arm_ASR_backend STATIC ${PRIVATE_SOURCE} ${PUBLIC_SOURCE} ${PRIVATE_SHADERS} ${PUBLIC_SHADERS})
+add_library(arm_asr::backend ALIAS Arm_ASR_backend)
 
 target_compile_features(Arm_ASR_backend PUBLIC cxx_std_20)
 
@@ -202,6 +203,40 @@ if(FFXM_USE_PREBUILT_SHADERS)
 	# The blob accessors include the *_permutations.h headers with angle brackets,
 	# so pointing at the checked-in blobs is a drop-in swap for the generated ones.
 	include_directories(${FFXM_PREBUILT_SHADERS_PATH})
+
+elseif(FFXM_USE_GLSL_SHADERS)
+
+	# Cross-platform GLSL -> SPIR-V compilation via tools/compile_glsl_shaders.py and glslc
+	# (works on Linux, macOS, and Windows without FidelityFX_SC.exe).
+	find_package(Python3 REQUIRED COMPONENTS Interpreter)
+	find_program(FFXM_GLSLC_EXECUTABLE NAMES glslc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+	if(NOT FFXM_GLSLC_EXECUTABLE)
+		message(FATAL_ERROR "glslc not found. Install the Vulkan SDK or Android NDK, or set FFXM_GLSLC_EXECUTABLE.")
+	endif()
+
+	get_filename_component(FFXM_PASS_SHADER_OUTPUT_PATH ${CMAKE_CURRENT_BINARY_DIR}/../shaders/vk ABSOLUTE)
+	include_directories(${FFXM_PASS_SHADER_OUTPUT_PATH})
+	# Fall back to prebuilt headers for passes not yet covered by shader_manifest.json
+	include_directories(${FFXM_PREBUILT_SHADERS_PATH})
+	file(MAKE_DIRECTORY ${FFXM_PASS_SHADER_OUTPUT_PATH})
+
+	set(_glsl_stamp ${FFXM_PASS_SHADER_OUTPUT_PATH}/glsl_shaders.stamp)
+	add_custom_command(
+		OUTPUT ${_glsl_stamp}
+		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/compile_glsl_shaders.py
+			--glslc ${FFXM_GLSLC_EXECUTABLE}
+			--manifest ${CMAKE_SOURCE_DIR}/tools/shader_manifest.json
+			--root ${CMAKE_SOURCE_DIR}
+			--output-dir ${FFXM_PASS_SHADER_OUTPUT_PATH}
+			--fp32
+		COMMAND ${CMAKE_COMMAND} -E touch ${_glsl_stamp}
+		DEPENDS
+			${CMAKE_SOURCE_DIR}/tools/compile_glsl_shaders.py
+			${CMAKE_SOURCE_DIR}/tools/shader_manifest.json
+		COMMENT "Compiling GLSL shaders cross-platform via glslc"
+	)
+	add_custom_target(ffxm_shader_permutations_vk DEPENDS ${_glsl_stamp})
+	add_dependencies(Arm_ASR_backend ffxm_shader_permutations_vk)
 
 else()
 

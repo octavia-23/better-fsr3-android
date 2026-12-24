@@ -480,6 +480,7 @@ typedef struct FfxmDeviceCapabilities {
     uint32_t                        waveLaneCountMax;                       ///< The maximum supported wavefront width.
     bool                            fp16Supported;                          ///< The device supports FP16 in hardware.
     bool                            raytracingSupported;                    ///< The device supports ray tracing.
+    bool                            computeQuadSupported;                   ///< Compute shaders support subgroup quad operations.
 } FfxmDeviceCapabilities;
 
 /// A structure encapsulating a 2-dimensional point, using 32bit unsigned integers.
