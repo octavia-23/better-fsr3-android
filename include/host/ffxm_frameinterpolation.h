@@ -29,7 +29,11 @@ extern "C" {
 
 typedef enum FfxmFrameInterpolationInitializationFlagBits {
     FFXM_FRAMEINTERPOLATION_ENABLE_HDR = (1 << 0),
-    FFXM_FRAMEINTERPOLATION_ENABLE_HALF_PRECISION = (1 << 1)
+    FFXM_FRAMEINTERPOLATION_ENABLE_HALF_PRECISION = (1 << 1),
+    /// Current back buffer and its history use RGBA8 UNORM. Output defaults to RGBA16F.
+    FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_BACKBUFFER = (1 << 2),
+    /// Use an RGBA8 UNORM destination for SDR interpolation. Independent of back buffer storage.
+    FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT = (1 << 3)
 } FfxmFrameInterpolationInitializationFlagBits;
 
 typedef enum FfxmFrameInterpolationPass {
@@ -43,6 +47,13 @@ typedef struct FfxmFrameInterpolationContextDescription {
     FfxmInterface    backendInterface;
 } FfxmFrameInterpolationContextDescription;
 
+typedef enum FfxmFrameInterpolationDepthFlagBits {
+    /// Device depth is inverted [1..0] (reversed-Z).
+    FFXM_FRAMEINTERPOLATION_DEPTH_INVERTED = (1 << 0),
+    /// Device depth uses an infinite far plane.
+    FFXM_FRAMEINTERPOLATION_DEPTH_INFINITE = (1 << 1)
+} FfxmFrameInterpolationDepthFlagBits;
+
 typedef struct FfxmFrameInterpolationDispatchDescription {
     FfxmCommandList  commandList;
     FfxmResource     currentBackBuffer;
@@ -51,8 +62,17 @@ typedef struct FfxmFrameInterpolationDispatchDescription {
     FfxmResource     dilatedDepth;
     FfxmResource     dilatedMotionVectors;
     FfxmResource     reconstructedPrevNearestDepth;
+    /// Optional HUD-less scene color (same size/format as currentBackBuffer). When supplied,
+    /// UI only appears in interpolated frames once, from currentBackBuffer, without warping or ghosting.
+    FfxmResource     hudLessColor;
+    /// Optional 1x1 R32_UINT scene-change tile counter produced by optical flow.
+    FfxmResource     sceneChangeDetection;
     float            interpolationTime; // [0.0, 1.0], typical 0.5
     bool             reset;
+    /// Camera near/far planes for depth linearization. If cameraNear <= 0, normalized depth is assumed.
+    float            cameraNear;
+    float            cameraFar;
+    uint32_t         depthFlags; // Combination of FfxmFrameInterpolationDepthFlagBits
 } FfxmFrameInterpolationDispatchDescription;
 
 typedef struct FFXM_ALIGNAS(8) FfxmFrameInterpolationContext {

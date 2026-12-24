@@ -96,6 +96,7 @@ static const ResourceBinding uavTextureBindingTable[] =
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_SPD_ATOMIC_COUNT,                         L"rw_spd_global_atomic" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_NEW_LOCKS,                                L"rw_new_locks" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_AUTOREACTIVE,                             L"rw_output_autoreactive" },
+    { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_AUTOCOMPOSITION_DEPRECATED,                L"rw_output_autocomposition" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_SHADING_CHANGE,                           L"rw_shading_change" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_FARTHEST_DEPTH,                           L"rw_farthest_depth" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_FARTHEST_DEPTH_MIP1,                      L"rw_farthest_depth_mip1" },
@@ -236,7 +237,7 @@ static void setupDeviceDepthToViewSpaceDepthParams(
 
 static FfxmErrorCode scheduleDispatch(
     FfxmFsr3UpscalerContext_Private* context,
-    const FfxmFsr3UpscalerDispatchDescription* params,
+    const void* params,
     const FfxmPipelineState* pipeline,
     uint32_t dispatchX,
     uint32_t dispatchY)
@@ -373,6 +374,22 @@ FfxmErrorCode fsr3UpscalerDestroy(FfxmFsr3UpscalerContext_Private* context)
     if (context->pipelineAccumulate.pipeline != nullptr && backendInterface->fpDestroyPipeline != nullptr) {
         backendInterface->fpDestroyPipeline(backendInterface, &context->pipelineAccumulate, context->effectContextId);
         memset(&context->pipelineAccumulate, 0, sizeof(context->pipelineAccumulate));
+    }
+    if (context->pipelineAccumulateSharpen.pipeline != nullptr && backendInterface->fpDestroyPipeline != nullptr) {
+        backendInterface->fpDestroyPipeline(backendInterface, &context->pipelineAccumulateSharpen, context->effectContextId);
+        memset(&context->pipelineAccumulateSharpen, 0, sizeof(context->pipelineAccumulateSharpen));
+    }
+    if (context->pipelineRCAS.pipeline != nullptr && backendInterface->fpDestroyPipeline != nullptr) {
+        backendInterface->fpDestroyPipeline(backendInterface, &context->pipelineRCAS, context->effectContextId);
+        memset(&context->pipelineRCAS, 0, sizeof(context->pipelineRCAS));
+    }
+    if (context->pipelineDebugView.pipeline != nullptr && backendInterface->fpDestroyPipeline != nullptr) {
+        backendInterface->fpDestroyPipeline(backendInterface, &context->pipelineDebugView, context->effectContextId);
+        memset(&context->pipelineDebugView, 0, sizeof(context->pipelineDebugView));
+    }
+    if (context->pipelineGenerateReactive.pipeline != nullptr && backendInterface->fpDestroyPipeline != nullptr) {
+        backendInterface->fpDestroyPipeline(backendInterface, &context->pipelineGenerateReactive, context->effectContextId);
+        memset(&context->pipelineGenerateReactive, 0, sizeof(context->pipelineGenerateReactive));
     }
 
     // 1. Release copy staging resources for surfaces created with initial data
@@ -880,13 +897,20 @@ FfxmErrorCode fsr3UpscalerCreate(
     }
 
     // Create compute pipeline for Compute Luminance Pyramid pass
+    const bool useQuadSPD = (contextDescription->flags & FFXM_FSR3UPSCALER_ENABLE_SPD_QUADS) &&
+                            context->deviceCapabilities.computeQuadSupported;
+    const uint32_t spdOptions = useQuadSPD ? FSR3UPSCALER_SHADER_PERMUTATION_SPD_QUADS : 0u;
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "ArmASR", "FSR3 pyramid reduction: %s",
+                        useQuadSPD ? "subgroup quads" : "shared memory");
+#endif
     wcscpy(pipelineDescription.name, L"FSR3-LUMA-PYRAMID");
     pipelineErr = context->contextDescription.backendInterface.fpCreateComputePipeline(
         &context->contextDescription.backendInterface,
         FFXM_EFFECT_FSR3UPSCALER,
         FFXM_FSR3UPSCALER_PASS_LUMA_PYRAMID,
         qualityPreset,
-        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_LUMA_PYRAMID, supportedFP16, canForceWave64, useLut),
+        spdOptions | getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_LUMA_PYRAMID, supportedFP16, canForceWave64, useLut),
         &pipelineDescription,
         context->effectContextId,
         &context->pipelineLumaPyramid);
@@ -912,7 +936,7 @@ FfxmErrorCode fsr3UpscalerCreate(
         FFXM_EFFECT_FSR3UPSCALER,
         FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE_PYRAMID,
         qualityPreset,
-        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE_PYRAMID, supportedFP16, canForceWave64, useLut),
+        spdOptions | getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE_PYRAMID, supportedFP16, canForceWave64, useLut),
         &pipelineDescription,
         context->effectContextId,
         &context->pipelineShadingChangePyramid);
@@ -1041,6 +1065,60 @@ FfxmErrorCode fsr3UpscalerCreate(
         getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_ACCUMULATE, supportedFP16, canForceWave64, /*useLut=*/true),
         context->pipelineAccumulate.srvTextureCount);
 #endif
+
+    // Optional passes: sharpening (Accumulate+RCAS), debug view, and reactive mask generation.
+    // Created eagerly so dispatch never fails on first use; they share the same root-constant layout
+    // except for RCAS and GenerateReactive, which have their own constant buffers staged at dispatch.
+    const auto createOptionalPipeline = [&](FfxmFsr3UpscalerPass passId, const wchar_t* name,
+                                            uint32_t permutationFlags, uint32_t cbWords,
+                                            FfxmPipelineState* outPipeline) -> FfxmErrorCode {
+        wcscpy(pipelineDescription.name, name);
+        pipelineDescription.rootConstantBufferCount = 1;
+        FfxmRootConstantDescription desc = { cbWords, FFXM_BIND_COMPUTE_SHADER_STAGE };
+        pipelineDescription.rootConstants = &desc;
+        FfxmErrorCode err = context->contextDescription.backendInterface.fpCreateComputePipeline(
+            &context->contextDescription.backendInterface,
+            FFXM_EFFECT_FSR3UPSCALER,
+            passId,
+            qualityPreset,
+            permutationFlags,
+            &pipelineDescription,
+            context->effectContextId,
+            outPipeline);
+        if (err == FFXM_OK) {
+            err = patchResourceBindings(outPipeline);
+        }
+        return err;
+    };
+
+    const uint32_t baseFlags = getPipelinePermutationFlags(
+        contextDescription->qualityMode, contextDescription->flags,
+        FFXM_FSR3UPSCALER_PASS_ACCUMULATE_SHARPEN, supportedFP16, canForceWave64, /*useLut=*/true);
+    pipelineErr = createOptionalPipeline(
+        FFXM_FSR3UPSCALER_PASS_ACCUMULATE_SHARPEN, L"FSR3-ACCUMULATE-SHARPEN", baseFlags,
+        sizeof(Fsr3UpscalerConstants) / sizeof(uint32_t), &context->pipelineAccumulateSharpen);
+    if (pipelineErr != FFXM_OK) return pipelineErr;
+
+    pipelineErr = createOptionalPipeline(
+        FFXM_FSR3UPSCALER_PASS_RCAS, L"FSR3-RCAS",
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags,
+                                    FFXM_FSR3UPSCALER_PASS_RCAS, supportedFP16, canForceWave64, useLut),
+        sizeof(Fsr3UpscalerRcasConstants) / sizeof(uint32_t), &context->pipelineRCAS);
+    if (pipelineErr != FFXM_OK) return pipelineErr;
+
+    pipelineErr = createOptionalPipeline(
+        FFXM_FSR3UPSCALER_PASS_DEBUG_VIEW, L"FSR3-DEBUG-VIEW",
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags,
+                                    FFXM_FSR3UPSCALER_PASS_DEBUG_VIEW, supportedFP16, canForceWave64, useLut),
+        sizeof(Fsr3UpscalerConstants) / sizeof(uint32_t), &context->pipelineDebugView);
+    if (pipelineErr != FFXM_OK) return pipelineErr;
+
+    pipelineErr = createOptionalPipeline(
+        FFXM_FSR3UPSCALER_PASS_GENERATE_REACTIVE, L"FSR3-GENERATE-REACTIVE",
+        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags,
+                                    FFXM_FSR3UPSCALER_PASS_GENERATE_REACTIVE, supportedFP16, canForceWave64, useLut),
+        sizeof(Fsr3UpscalerGenerateReactiveConstants) / sizeof(uint32_t), &context->pipelineGenerateReactive);
+    if (pipelineErr != FFXM_OK) return pipelineErr;
 
     return FFXM_OK;
 }
@@ -1657,12 +1735,37 @@ FFXM_API FfxmErrorCode ffxmFsr3UpscalerContextDispatch(
             dispatchResult = scheduleDispatch(contextPrivate, pDispatchDescription, &contextPrivate->pipelineLumaInstability, dispatchLumaInstabilityX, dispatchLumaInstabilityY);
         }
 
-        // Schedule Accumulate compute pass
+        // Schedule Accumulate compute pass (sharpening variant suppresses direct output write)
+        const bool sharpen = pDispatchDescription->enableSharpening && pDispatchDescription->sharpness > 0.0f;
         if (dispatchResult == FFXM_OK) {
             const int32_t threadGroupWorkRegionDim = 8;
             const int32_t dispatchAccumulateX = (pendingConstants.upscaleSize[0] + (threadGroupWorkRegionDim - 1)) / threadGroupWorkRegionDim;
             const int32_t dispatchAccumulateY = (pendingConstants.upscaleSize[1] + (threadGroupWorkRegionDim - 1)) / threadGroupWorkRegionDim;
-            dispatchResult = scheduleDispatch(contextPrivate, pDispatchDescription, &contextPrivate->pipelineAccumulate, dispatchAccumulateX, dispatchAccumulateY);
+            const FfxmPipelineState* accumulatePipeline = sharpen
+                ? &contextPrivate->pipelineAccumulateSharpen : &contextPrivate->pipelineAccumulate;
+            dispatchResult = scheduleDispatch(contextPrivate, pDispatchDescription, accumulatePipeline, dispatchAccumulateX, dispatchAccumulateY);
+        }
+
+        // RCAS sharpening and debug view consume the current-frame internal upscaled color,
+        // not the previous-frame history used as Accumulate's SRV input.
+        contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR] =
+            contextPrivate->uavResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR];
+        contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_RCAS_INPUT] =
+            contextPrivate->uavResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR];
+
+        // RCAS pass runs after the sharpening Accumulate variant (64 threads per workgroup).
+        if (dispatchResult == FFXM_OK && sharpen) {
+            const uint32_t dispatchRcasX = (pendingConstants.upscaleSize[0] + 63) / 64;
+            const uint32_t dispatchRcasY = pendingConstants.upscaleSize[1];
+            dispatchResult = scheduleDispatch(contextPrivate, pDispatchDescription, &contextPrivate->pipelineRCAS, dispatchRcasX, dispatchRcasY);
+        }
+
+        // Optional debug visualization pass overwrites the presentation output.
+        if (dispatchResult == FFXM_OK &&
+            (pDispatchDescription->flags & FFXM_FSR3UPSCALER_DISPATCH_DRAW_DEBUG_VIEW) != 0) {
+            const uint32_t dispatchDebugX = (pendingConstants.upscaleSize[0] + 7) / 8;
+            const uint32_t dispatchDebugY = (pendingConstants.upscaleSize[1] + 7) / 8;
+            dispatchResult = scheduleDispatch(contextPrivate, pDispatchDescription, &contextPrivate->pipelineDebugView, dispatchDebugX, dispatchDebugY);
         }
 
         // Execute scheduled GPU jobs only if all jobs scheduled successfully
@@ -1756,9 +1859,55 @@ FFXM_API FfxmErrorCode ffxmFsr3UpscalerContextGenerateReactiveMask(
         &genReactiveConsts,
         sizeof(genReactiveConsts));
 
-    // Milestone 2 boundary: GPU reactive mask generation pass is scheduled in Milestone 3.
-    // Return FFXM_ERROR_INCOMPLETE_INTERFACE to prevent reporting execution before GPU jobs are scheduled.
-    return FFXM_ERROR_INCOMPLETE_INTERFACE;
+    FFXM_RETURN_ON_ERROR(pParams->colorOpaqueOnly.resource != nullptr, FFXM_ERROR_INVALID_ARGUMENT);
+    FFXM_RETURN_ON_ERROR(pParams->colorPreUpscale.resource != nullptr, FFXM_ERROR_INVALID_ARGUMENT);
+    FFXM_RETURN_ON_ERROR(pParams->outReactive.resource != nullptr, FFXM_ERROR_INVALID_ARGUMENT);
+    FFXM_RETURN_ON_ERROR(pParams->renderSize.width > 0 &&
+                         pParams->renderSize.width <= contextPrivate->contextDescription.maxRenderSize.width &&
+                         pParams->renderSize.height > 0 &&
+                         pParams->renderSize.height <= contextPrivate->contextDescription.maxRenderSize.height,
+                         FFXM_ERROR_OUT_OF_RANGE);
+    FFXM_RETURN_ON_ERROR(contextPrivate->pipelineGenerateReactive.pipeline != nullptr, FFXM_ERROR_UNSUPPORTED_DEVICE);
+
+    FfxmInterface* backend = &contextPrivate->contextDescription.backendInterface;
+    FfxmResourceInternal regOpaqueOnly = {};
+    FfxmResourceInternal regPreUpscale = {};
+    FfxmResourceInternal regOutReactive = {};
+    FfxmErrorCode err = backend->fpRegisterResource(backend, &pParams->colorOpaqueOnly, contextPrivate->effectContextId, &regOpaqueOnly);
+    if (err == FFXM_OK) {
+        err = backend->fpRegisterResource(backend, &pParams->colorPreUpscale, contextPrivate->effectContextId, &regPreUpscale);
+    }
+    if (err == FFXM_OK) {
+        err = backend->fpRegisterResource(backend, &pParams->outReactive, contextPrivate->effectContextId, &regOutReactive);
+    }
+
+    // Temporarily route this pass's dynamic resources through the context tables used by scheduleDispatch.
+    contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_OPAQUE_ONLY] = regOpaqueOnly;
+    contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_COLOR] = regPreUpscale;
+    contextPrivate->uavResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_AUTOREACTIVE] = regOutReactive;
+    // Autocomposition output is not part of the public API; alias to the reactive output for the
+    // deprecated shader binding so the descriptor is valid without allocating an extra surface.
+    contextPrivate->uavResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_AUTOCOMPOSITION_DEPRECATED] = regOutReactive;
+
+    if (err == FFXM_OK) {
+        const uint32_t dispatchX = (pParams->renderSize.width + 7) / 8;
+        const uint32_t dispatchY = (pParams->renderSize.height + 7) / 8;
+        err = scheduleDispatch(contextPrivate, pParams, &contextPrivate->pipelineGenerateReactive, dispatchX, dispatchY);
+        if (err == FFXM_OK && backend->fpExecuteGpuJobs) {
+            err = backend->fpExecuteGpuJobs(backend, pParams->commandList);
+        }
+    }
+
+    if (backend->fpUnregisterResources) {
+        FfxmErrorCode unregErr = backend->fpUnregisterResources(backend, pParams->commandList, contextPrivate->effectContextId);
+        if (err == FFXM_OK) err = unregErr;
+    }
+    contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_OPAQUE_ONLY].internalIndex = -1;
+    contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_COLOR].internalIndex = -1;
+    contextPrivate->uavResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_AUTOREACTIVE].internalIndex = -1;
+    contextPrivate->uavResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_AUTOCOMPOSITION_DEPRECATED].internalIndex = -1;
+
+    return err;
 }
 
 FFXM_API FfxmErrorCode ffxmFsr3UpscalerContextDestroy(

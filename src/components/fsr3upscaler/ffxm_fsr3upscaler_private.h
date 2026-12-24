@@ -50,6 +50,7 @@ typedef enum Fsr3UpscalerShaderPermutationOptions
     FSR3UPSCALER_SHADER_PERMUTATION_APPLY_BALANCED_OPT          = (1 << 8),  ///< Apply optimizations used by "Balanced" preset
     FSR3UPSCALER_SHADER_PERMUTATION_APPLY_PERFORMANCE_OPT       = (1 << 9),  ///< Apply optimizations used by "Performance" preset
     FSR3UPSCALER_SHADER_PERMUTATION_APPLY_ULTRA_PERFORMANCE_OPT = (1 << 10), ///< Apply optimizations used by "Ultra Performance" preset
+    FSR3UPSCALER_SHADER_PERMUTATION_SPD_QUADS                   = (1 << 11),
 } Fsr3UpscalerShaderPermutationOptions;
 
 // Constants for FSR3 Upscaler dispatches. Must be kept in sync with cbFSR3Upscaler in shaders.

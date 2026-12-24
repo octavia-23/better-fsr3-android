@@ -56,15 +56,13 @@ namespace arm
 
 /// The size of the context specified in 32-bit values.
 ///
-/// Windows x64: 65,536 uint32 entries (256 KB = 262,144 bytes).
-/// Android arm64 / other: 131,072 uint32 entries (512 KB = 524,288 bytes).
+/// 65,536 uint32 entries (256 KB = 262,144 bytes) on all targets.
+/// The private implementation is 135,576 bytes on Windows x64 and 250,776 bytes
+/// on Android arm64 (wchar_t is 4 bytes), so 256 KB fits both with headroom
+/// while staying well under the 1 MB stack typical of Android worker threads.
 ///
 /// @ingroup ffxmFsr3Upscaler
-#if defined(_WIN32)
 #define FFXM_FSR3UPSCALER_CONTEXT_SIZE       (65536)
-#else
-#define FFXM_FSR3UPSCALER_CONTEXT_SIZE       (131072)
-#endif
 
 #if defined(__cplusplus)
 #define FFXM_ALIGNAS(x) alignas(x)
@@ -149,6 +147,7 @@ typedef enum FfxmFsr3UpscalerInitializationFlagBits {
     FFXM_FSR3UPSCALER_ENABLE_DYNAMIC_RESOLUTION                  = (1<<6), ///< A bit indicating that the application uses dynamic resolution scaling.
     FFXM_FSR3UPSCALER_ENABLE_TEXTURE1D_USAGE                     = (1<<7), ///< Deprecated flag maintained for API backwards compatibility.
     FFXM_FSR3UPSCALER_ENABLE_DEBUG_CHECKING                      = (1<<8), ///< A bit indicating that the runtime should check API parameters and report issues.
+    FFXM_FSR3UPSCALER_ENABLE_SPD_QUADS                           = (1<<9), ///< Request subgroup reductions on supported compute devices.
 } FfxmFsr3UpscalerInitializationFlagBits;
 
 /// Bit flags passed to <c><i>FfxmFsr3UpscalerDispatchDescription::flags</i></c>.

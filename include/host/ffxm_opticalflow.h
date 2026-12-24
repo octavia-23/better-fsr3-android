@@ -48,7 +48,7 @@ typedef struct FfxmOpticalflowDispatchDescription {
     FfxmCommandList  commandList;
     FfxmResource     color;
     FfxmResource     opticalFlowVector;
-    FfxmResource     opticalFlowSCD;
+    FfxmResource     opticalFlowSCD; ///< Optional 1x1 R32_UINT per-frame count. Requires storage and transfer destination usage.
     bool             reset;
 } FfxmOpticalflowDispatchDescription;
 

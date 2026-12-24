@@ -15,6 +15,12 @@ struct FrameInterpolationConstants {
     uint32_t uReset;
     float    fDepthThreshold;
     float    fMotionScale;
+    float    fDepthLinearA;
+    float    fDepthLinearB;
+    uint32_t uHudLessValid;
+    uint32_t uSceneChangeValid;
+    uint32_t uSceneChangeThreshold;
+    uint32_t uPadding;
 };
 
 struct FfxmFrameInterpolationContext_Private {
@@ -23,8 +29,9 @@ struct FfxmFrameInterpolationContext_Private {
     uint32_t                                     effectContextId;
     uint32_t                                     frameIndex;
     bool                                         firstExecution;
-    FfxmResourceInternal                         historyColor;
-    FfxmResourceInternal                         interpolatedStaging;
+    uint32_t                                     historyIndex;
+    // Ping-pong history: [historyIndex] is previous frame, [1 - historyIndex] receives this frame.
+    FfxmResourceInternal                         historyColor[2];
     FfxmPipelineState                            pipelineInterpolate;
     FfxmConstantBuffer                           constantBuffer;
 };

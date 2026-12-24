@@ -4,6 +4,9 @@
 #include "ffxm_frameinterpolation_private.h"
 #include "host/ffxm_assert.h"
 #include "host/ffxm_util.h"
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <cwchar>
 
@@ -19,6 +22,10 @@ FfxmErrorCode ffxmFrameInterpolationContextCreate(
     FFXM_RETURN_ON_ERROR(contextDescription->backendInterface.fpCreateBackendContext, FFXM_ERROR_INCOMPLETE_INTERFACE);
     FFXM_RETURN_ON_ERROR(contextDescription->backendInterface.fpDestroyBackendContext, FFXM_ERROR_INCOMPLETE_INTERFACE);
 
+    if ((contextDescription->flags & FFXM_FRAMEINTERPOLATION_ENABLE_HDR) &&
+        (contextDescription->flags & FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT))
+        return FFXM_ERROR_INVALID_ARGUMENT;
+
     if (contextDescription->maxDisplaySize.width == 0 || contextDescription->maxDisplaySize.height == 0) {
         return FFXM_ERROR_INVALID_ARGUMENT;
     }
@@ -30,8 +37,9 @@ FfxmErrorCode ffxmFrameInterpolationContextCreate(
     priv->effectContextId = 0;
     priv->frameIndex = 0;
     priv->firstExecution = true;
-    priv->historyColor.internalIndex = -1;
-    priv->interpolatedStaging.internalIndex = -1;
+    priv->historyColor[0].internalIndex = -1;
+    priv->historyColor[1].internalIndex = -1;
+    priv->historyIndex = 0;
 
     // 1. Create backend context FIRST so backend state is initialized
     FfxmErrorCode err = priv->backendInterface.fpCreateBackendContext(&priv->backendInterface, &priv->effectContextId);
@@ -52,7 +60,8 @@ FfxmErrorCode ffxmFrameInterpolationContextCreate(
         return FFXM_ERROR_UNSUPPORTED_DEVICE;
     }
 
-    // 3. Allocate internal resources with transactional rollback
+    // 3. Allocate ping-pong history resources with transactional rollback.
+    //    These hold cross-frame history and must NOT be marked ALIASABLE.
     if (priv->backendInterface.fpCreateResource) {
         FfxmCreateResourceDescription resDesc = {};
         resDesc.heapType = FFXM_HEAP_TYPE_DEFAULT;
@@ -62,25 +71,16 @@ FfxmErrorCode ffxmFrameInterpolationContextCreate(
         resDesc.resourceDescription.height = contextDescription->maxDisplaySize.height;
         resDesc.resourceDescription.depth = 1;
         resDesc.resourceDescription.mipCount = 1;
-        resDesc.resourceDescription.flags = FFXM_RESOURCE_FLAGS_ALIASABLE;
+        resDesc.resourceDescription.flags = FFXM_RESOURCE_FLAGS_NONE;
         resDesc.resourceDescription.usage = FFXM_RESOURCE_USAGE_UAV;
-        resDesc.name = L"FrameInterpolation_HistoryColor";
 
-        err = priv->backendInterface.fpCreateResource(&priv->backendInterface, &resDesc, priv->effectContextId, &priv->historyColor);
-        if (err != FFXM_OK) {
-            priv->backendInterface.fpDestroyBackendContext(&priv->backendInterface, priv->effectContextId);
-            return err;
-        }
-
-        // Allocate interpolated staging texture
-        resDesc.name = L"FrameInterpolation_InterpolatedStaging";
-        err = priv->backendInterface.fpCreateResource(&priv->backendInterface, &resDesc, priv->effectContextId, &priv->interpolatedStaging);
-        if (err != FFXM_OK) {
-            if (priv->backendInterface.fpDestroyResource && priv->historyColor.internalIndex != -1) {
-                priv->backendInterface.fpDestroyResource(&priv->backendInterface, priv->historyColor);
+        for (uint32_t i = 0; i < 2; ++i) {
+            resDesc.name = i == 0 ? L"FrameInterpolation_HistoryColor0" : L"FrameInterpolation_HistoryColor1";
+            err = priv->backendInterface.fpCreateResource(&priv->backendInterface, &resDesc, priv->effectContextId, &priv->historyColor[i]);
+            if (err != FFXM_OK) {
+                ffxmFrameInterpolationContextDestroy(context);
+                return err;
             }
-            priv->backendInterface.fpDestroyBackendContext(&priv->backendInterface, priv->effectContextId);
-            return err;
         }
     }
 
@@ -109,7 +109,7 @@ FfxmErrorCode ffxmFrameInterpolationContextCreate(
             FFXM_EFFECT_FRAMEINTERPOLATION,
             FFXM_FRAMEINTERPOLATION_PASS_INTERPOLATE,
             0,
-            0,
+            contextDescription->flags & FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT,
             &pipelineDescription,
             priv->effectContextId,
             &priv->pipelineInterpolate);
@@ -137,9 +137,34 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     FFXM_RETURN_ON_ERROR(dispatchDescription->reconstructedPrevNearestDepth.resource, FFXM_ERROR_INVALID_ARGUMENT);
 
     auto* priv = reinterpret_cast<FfxmFrameInterpolationContext_Private*>(context);
+    // vkCmdCopyImage requires compatible source and history texel sizes and dimensions.
+    const auto& backBufferDesc = dispatchDescription->currentBackBuffer.description;
+    const auto format = backBufferDesc.format;
+    const bool rgba8 = (priv->contextDescription.flags & FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_BACKBUFFER) != 0;
+    FFXM_RETURN_ON_ERROR(format == (rgba8 ? FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM : FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT)
+                         || (!rgba8 && format == FFXM_SURFACE_FORMAT_UNKNOWN), FFXM_ERROR_INVALID_ARGUMENT);
+    if (backBufferDesc.width != 0 || backBufferDesc.height != 0) {
+        FFXM_RETURN_ON_ERROR(backBufferDesc.width == priv->contextDescription.maxDisplaySize.width &&
+                             backBufferDesc.height == priv->contextDescription.maxDisplaySize.height,
+                             FFXM_ERROR_INVALID_ARGUMENT);
+    }
+    const auto& output = dispatchDescription->currentInterpolatedOutput.description;
+    const bool compactOutput = (priv->contextDescription.flags & FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT) != 0;
+    const auto requiredFormat = compactOutput ? FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM : FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+    FFXM_RETURN_ON_ERROR(output.format == requiredFormat || (!compactOutput && output.format == FFXM_SURFACE_FORMAT_UNKNOWN),
+                         FFXM_ERROR_INVALID_ARGUMENT);
+    if (output.width || output.height) {
+        FFXM_RETURN_ON_ERROR(output.width == priv->contextDescription.maxDisplaySize.width &&
+                             output.height == priv->contextDescription.maxDisplaySize.height,
+                             FFXM_ERROR_INVALID_ARGUMENT);
+    }
+    const auto prevDepthFormat = dispatchDescription->reconstructedPrevNearestDepth.description.format;
+    FFXM_RETURN_ON_ERROR(prevDepthFormat == FFXM_SURFACE_FORMAT_UNKNOWN ||
+                         prevDepthFormat == FFXM_SURFACE_FORMAT_R32_UINT,
+                         FFXM_ERROR_INVALID_ARGUMENT);
     const bool isReset = (dispatchDescription->reset || priv->firstExecution);
 
-    // Stage constant buffer
+    // Stage constant buffer with depth linearization and HUD/SCD configuration
     FrameInterpolationConstants constants = {};
     constants.iDisplaySize[0] = static_cast<int32_t>(priv->contextDescription.maxDisplaySize.width);
     constants.iDisplaySize[1] = static_cast<int32_t>(priv->contextDescription.maxDisplaySize.height);
@@ -147,43 +172,88 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     constants.fInvDisplaySize[1] = 1.0f / static_cast<float>(priv->contextDescription.maxDisplaySize.height);
     constants.fInterpolationTime = dispatchDescription->interpolationTime > 0.0f ? dispatchDescription->interpolationTime : 0.5f;
     constants.uReset = isReset ? 1u : 0u;
-    constants.fDepthThreshold = 0.05f;
     constants.fMotionScale = 1.0f;
 
-    priv->frameIndex++;
-    priv->firstExecution = false;
+    if (dispatchDescription->cameraNear > 0.0f && dispatchDescription->cameraFar > dispatchDescription->cameraNear) {
+        // linearZ = fDepthLinearB / (deviceDepth + fDepthLinearA), independent of clip ratios / reversed-Z.
+        const bool inverted = (dispatchDescription->depthFlags & FFXM_FRAMEINTERPOLATION_DEPTH_INVERTED) != 0;
+        const bool infinite = (dispatchDescription->depthFlags & FFXM_FRAMEINTERPOLATION_DEPTH_INFINITE) != 0;
+        float fMin = dispatchDescription->cameraNear;
+        float fMax = dispatchDescription->cameraFar;
+        if (inverted) std::swap(fMin, fMax);
+        const float fQ = (fabsf(fMin - fMax) > 1e-7f) ? (fMax / (fMin - fMax)) : 0.0f;
+        const float c = (inverted != infinite) ? (0.0f + FLT_EPSILON) : (-1.0f - FLT_EPSILON);
+        const float e = infinite ? fMax : (inverted ? fQ * fMin : -fMin - FLT_EPSILON);
+        constants.fDepthLinearA = c;
+        constants.fDepthLinearB = e;
+        constants.fDepthThreshold = 0.15f; // relative view-space depth change
+    } else {
+        // Legacy normalized depth [0..1] fallback for callers without camera planes.
+        constants.fDepthLinearA = 0.0f;
+        constants.fDepthLinearB = 1.0f;
+        constants.fDepthThreshold = 0.05f;
+    }
+
+    constants.uHudLessValid = dispatchDescription->hudLessColor.resource ? 1u : 0u;
+    constants.uSceneChangeValid = dispatchDescription->sceneChangeDetection.resource ? 1u : 0u;
+    // Optical flow prepare counts changed tiles over a (displayW/32)x(displayH/32) grid.
+    const uint32_t scdTiles = std::max(1u,
+        ((priv->contextDescription.maxDisplaySize.width + 31) / 32) *
+        ((priv->contextDescription.maxDisplaySize.height + 31) / 32));
+    constants.uSceneChangeThreshold = std::max(4u, scdTiles * 3u / 100u);
 
     priv->constantBuffer.num32BitEntries = static_cast<uint32_t>(sizeof(FrameInterpolationConstants) / sizeof(uint32_t));
     std::memcpy(priv->constantBuffer.data, &constants, sizeof(FrameInterpolationConstants));
 
-    // Register dynamic resources with backend if available
+    // Register dynamic resources; every early return unregisters before leaving.
     FfxmResourceInternal regCurrentBackBuffer = {};
     FfxmResourceInternal regInterpolatedOutput = {};
     FfxmResourceInternal regOpticalFlow = {};
     FfxmResourceInternal regDilatedDepth = {};
     FfxmResourceInternal regDilatedMotionVectors = {};
     FfxmResourceInternal regPrevDepth = {};
+    FfxmResourceInternal regHudLess = {};
+    FfxmResourceInternal regSceneChange = {};
+
+    FfxmErrorCode result = FFXM_OK;
+    const auto unregisterAll = [&]() {
+        if (priv->backendInterface.fpUnregisterResources) {
+            FfxmErrorCode unreg = priv->backendInterface.fpUnregisterResources(
+                &priv->backendInterface, dispatchDescription->commandList, priv->effectContextId);
+            if (result == FFXM_OK) result = unreg;
+        }
+    };
 
     if (priv->backendInterface.fpRegisterResource) {
-        FfxmErrorCode err = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->currentBackBuffer, priv->effectContextId, &regCurrentBackBuffer);
-        if (err != FFXM_OK) return err;
-        err = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->currentInterpolatedOutput, priv->effectContextId, &regInterpolatedOutput);
-        if (err != FFXM_OK) return err;
-        err = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->opticalFlowVector, priv->effectContextId, &regOpticalFlow);
-        if (err != FFXM_OK) return err;
-        err = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->dilatedDepth, priv->effectContextId, &regDilatedDepth);
-        if (err != FFXM_OK) return err;
-        err = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->dilatedMotionVectors, priv->effectContextId, &regDilatedMotionVectors);
-        if (err != FFXM_OK) return err;
-        err = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->reconstructedPrevNearestDepth, priv->effectContextId, &regPrevDepth);
-        if (err != FFXM_OK) return err;
+        auto reg = [&](const FfxmResource* res, FfxmResourceInternal* out) -> FfxmErrorCode {
+            return priv->backendInterface.fpRegisterResource(&priv->backendInterface, res, priv->effectContextId, out);
+        };
+        result = reg(&dispatchDescription->currentBackBuffer, &regCurrentBackBuffer);
+        if (result == FFXM_OK) result = reg(&dispatchDescription->currentInterpolatedOutput, &regInterpolatedOutput);
+        if (result == FFXM_OK) result = reg(&dispatchDescription->opticalFlowVector, &regOpticalFlow);
+        if (result == FFXM_OK) result = reg(&dispatchDescription->dilatedDepth, &regDilatedDepth);
+        if (result == FFXM_OK) result = reg(&dispatchDescription->dilatedMotionVectors, &regDilatedMotionVectors);
+        if (result == FFXM_OK) result = reg(&dispatchDescription->reconstructedPrevNearestDepth, &regPrevDepth);
+        if (result == FFXM_OK && dispatchDescription->hudLessColor.resource) {
+            result = reg(&dispatchDescription->hudLessColor, &regHudLess);
+        } else {
+            regHudLess = regCurrentBackBuffer;
+        }
+        if (result == FFXM_OK && dispatchDescription->sceneChangeDetection.resource) {
+            result = reg(&dispatchDescription->sceneChangeDetection, &regSceneChange);
+        }
+        if (result != FFXM_OK) {
+            unregisterAll();
+            return result;
+        }
     }
 
     const uint32_t dispatchX = (priv->contextDescription.maxDisplaySize.width + 7) / 8;
     const uint32_t dispatchY = (priv->contextDescription.maxDisplaySize.height + 7) / 8;
+    const FfxmResourceInternal prevHistory = priv->historyColor[priv->historyIndex];
+    const FfxmResourceInternal currHistory = priv->historyColor[1 - priv->historyIndex];
 
-    // Schedule Frame Interpolation GPU compute job
-    if (priv->backendInterface.fpScheduleGpuJob) {
+    if (result == FFXM_OK && priv->backendInterface.fpScheduleGpuJob) {
         FfxmGpuJobDescription jobInterp = {};
         jobInterp.jobType = FFXM_GPU_JOB_COMPUTE;
         jobInterp.computeJobDescriptor.pipeline = priv->pipelineInterpolate;
@@ -193,53 +263,45 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
 
         jobInterp.computeJobDescriptor.srvTextures[0] = regCurrentBackBuffer;
         std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[0], L"r_current_back_buffer");
-
-        jobInterp.computeJobDescriptor.srvTextures[1] = priv->historyColor;
+        jobInterp.computeJobDescriptor.srvTextures[1] = prevHistory;
         std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[1], L"r_history_color");
-
         jobInterp.computeJobDescriptor.srvTextures[2] = regOpticalFlow;
         std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[2], L"r_optical_flow");
-
         jobInterp.computeJobDescriptor.srvTextures[3] = regDilatedDepth;
         std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[3], L"r_dilated_depth");
-
         jobInterp.computeJobDescriptor.srvTextures[4] = regDilatedMotionVectors;
         std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[4], L"r_dilated_motion_vectors");
-
         jobInterp.computeJobDescriptor.srvTextures[5] = regPrevDepth;
         std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[5], L"r_reconstructed_prev_nearest_depth");
+        jobInterp.computeJobDescriptor.srvTextures[6] = regHudLess;
+        std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[6], L"r_hud_less_color");
+        jobInterp.computeJobDescriptor.srvTextures[7] = regSceneChange;
+        std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[7], L"r_scene_change_detection");
 
         jobInterp.computeJobDescriptor.uavTextures[0] = regInterpolatedOutput;
         jobInterp.computeJobDescriptor.uavTextureMips[0] = 0;
         std::wcscpy(jobInterp.computeJobDescriptor.uavTextureNames[0], L"rw_interpolated_output");
+        jobInterp.computeJobDescriptor.uavTextures[1] = currHistory;
+        jobInterp.computeJobDescriptor.uavTextureMips[1] = 0;
+        std::wcscpy(jobInterp.computeJobDescriptor.uavTextureNames[1], L"rw_history_color");
 
         jobInterp.computeJobDescriptor.cbs[0] = priv->constantBuffer;
         std::wcscpy(jobInterp.computeJobDescriptor.cbNames[0], L"cbFrameInterpolation");
 
-        FfxmErrorCode err = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &jobInterp);
-        if (err != FFXM_OK) return err;
-
-        // Schedule history update copy job: regCurrentBackBuffer -> priv->historyColor
-        FfxmGpuJobDescription jobCopy = {};
-        jobCopy.jobType = FFXM_GPU_JOB_COPY;
-        jobCopy.copyJobDescriptor.src = regCurrentBackBuffer;
-        jobCopy.copyJobDescriptor.dst = priv->historyColor;
-        err = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &jobCopy);
-        if (err != FFXM_OK) return err;
+        result = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &jobInterp);
     }
 
-    // Execute jobs
-    if (priv->backendInterface.fpExecuteGpuJobs) {
-        FfxmErrorCode err = priv->backendInterface.fpExecuteGpuJobs(&priv->backendInterface, dispatchDescription->commandList);
-        if (err != FFXM_OK) return err;
+    if (result == FFXM_OK && priv->backendInterface.fpExecuteGpuJobs) {
+        result = priv->backendInterface.fpExecuteGpuJobs(&priv->backendInterface, dispatchDescription->commandList);
     }
 
-    // Unregister dynamic resources
-    if (priv->backendInterface.fpUnregisterResources) {
-        FfxmErrorCode err = priv->backendInterface.fpUnregisterResources(&priv->backendInterface, dispatchDescription->commandList, priv->effectContextId);
-        if (err != FFXM_OK) return err;
-    }
+    unregisterAll();
+    if (result != FFXM_OK) return result;
 
+    // Commit frame progression only after the dispatch completes cleanly.
+    priv->historyIndex = 1 - priv->historyIndex;
+    priv->frameIndex++;
+    priv->firstExecution = false;
     return FFXM_OK;
 }
 
@@ -257,13 +319,11 @@ FfxmErrorCode ffxmFrameInterpolationContextDestroy(FfxmFrameInterpolationContext
     }
 
     if (priv->backendInterface.fpDestroyResource) {
-        if (priv->historyColor.internalIndex != -1) {
-            priv->backendInterface.fpDestroyResource(&priv->backendInterface, priv->historyColor);
-            priv->historyColor.internalIndex = -1;
-        }
-        if (priv->interpolatedStaging.internalIndex != -1) {
-            priv->backendInterface.fpDestroyResource(&priv->backendInterface, priv->interpolatedStaging);
-            priv->interpolatedStaging.internalIndex = -1;
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (priv->historyColor[i].internalIndex != -1) {
+                priv->backendInterface.fpDestroyResource(&priv->backendInterface, priv->historyColor[i]);
+                priv->historyColor[i].internalIndex = -1;
+            }
         }
     }
 

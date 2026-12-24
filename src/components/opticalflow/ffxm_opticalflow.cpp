@@ -64,7 +64,8 @@ FfxmErrorCode ffxmOpticalflowContextCreate(
         resDesc.resourceDescription.height = priv->quarterHeight;
         resDesc.resourceDescription.depth = 1;
         resDesc.resourceDescription.mipCount = 4;
-        resDesc.resourceDescription.flags = FFXM_RESOURCE_FLAGS_ALIASABLE;
+        // Mip 0 stores previous-frame luminance for SCD; persistent history must not alias.
+        resDesc.resourceDescription.flags = FFXM_RESOURCE_FLAGS_NONE;
         resDesc.resourceDescription.usage = FFXM_RESOURCE_USAGE_UAV;
         resDesc.name = L"OpticalFlow_Pyramid";
 
@@ -152,6 +153,19 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
     FFXM_RETURN_ON_ERROR(dispatchDescription->opticalFlowVector.resource, FFXM_ERROR_INVALID_ARGUMENT);
 
     auto* priv = reinterpret_cast<FfxmOpticalflowContext_Private*>(context);
+    if (dispatchDescription->opticalFlowSCD.resource) {
+        const auto& scdDesc = dispatchDescription->opticalFlowSCD.description;
+        FFXM_RETURN_ON_ERROR(scdDesc.format == FFXM_SURFACE_FORMAT_UNKNOWN ||
+                             scdDesc.format == FFXM_SURFACE_FORMAT_R32_UINT,
+                             FFXM_ERROR_INVALID_ARGUMENT);
+        if (scdDesc.width != 0 || scdDesc.height != 0) {
+            FFXM_RETURN_ON_ERROR(scdDesc.width == 1 && scdDesc.height == 1,
+                                 FFXM_ERROR_INVALID_ARGUMENT);
+        }
+        // FFXM_RESOURCE_USAGE_READ_ONLY is 0; SCD is written atomically and always requires UAV.
+        FFXM_RETURN_ON_ERROR((scdDesc.usage & FFXM_RESOURCE_USAGE_UAV) != 0,
+                             FFXM_ERROR_INVALID_ARGUMENT);
+    }
     const bool isReset = (dispatchDescription->reset || priv->firstExecution);
 
     // Stage constant buffer (quarter-resolution 4-level pyramid)
@@ -164,9 +178,6 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
     constants.fSceneChangeThreshold = 0.25f;
     constants.uReset = isReset ? 1u : 0u;
 
-    priv->frameIndex++;
-    priv->firstExecution = false;
-
     priv->constantBuffer.num32BitEntries = static_cast<uint32_t>(sizeof(OpticalflowConstants) / sizeof(uint32_t));
     std::memcpy(priv->constantBuffer.data, &constants, sizeof(OpticalflowConstants));
 
@@ -174,14 +185,26 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
     FfxmResourceInternal regColor = {};
     FfxmResourceInternal regFlowVector = {};
     FfxmResourceInternal regFlowScd = {};
+    FfxmErrorCode result = FFXM_OK;
+    const auto unregisterAll = [&]() {
+        if (priv->backendInterface.fpUnregisterResources) {
+            FfxmErrorCode unreg = priv->backendInterface.fpUnregisterResources(
+                &priv->backendInterface, dispatchDescription->commandList, priv->effectContextId);
+            if (result == FFXM_OK) result = unreg;
+        }
+    };
+
     if (priv->backendInterface.fpRegisterResource) {
-        FfxmErrorCode err = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->color, priv->effectContextId, &regColor);
-        if (err != FFXM_OK) return err;
-        err = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->opticalFlowVector, priv->effectContextId, &regFlowVector);
-        if (err != FFXM_OK) return err;
-        if (dispatchDescription->opticalFlowSCD.resource) {
-            err = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->opticalFlowSCD, priv->effectContextId, &regFlowScd);
-            if (err != FFXM_OK) return err;
+        result = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->color, priv->effectContextId, &regColor);
+        if (result == FFXM_OK) {
+            result = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->opticalFlowVector, priv->effectContextId, &regFlowVector);
+        }
+        if (result == FFXM_OK && dispatchDescription->opticalFlowSCD.resource) {
+            result = priv->backendInterface.fpRegisterResource(&priv->backendInterface, &dispatchDescription->opticalFlowSCD, priv->effectContextId, &regFlowScd);
+        }
+        if (result != FFXM_OK) {
+            unregisterAll();
+            return result;
         }
     }
 
@@ -189,7 +212,19 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
     const uint32_t dispatchY = (priv->quarterHeight + 7) / 8;
 
     // Schedule optical flow prepare and search GPU jobs
-    if (priv->backendInterface.fpScheduleGpuJob) {
+    if (result == FFXM_OK && priv->backendInterface.fpScheduleGpuJob) {
+        // The shader atomically counts changed tiles for this frame only.
+        const auto sceneChange = dispatchDescription->opticalFlowSCD.resource ? regFlowScd : priv->sceneChangeHist;
+        FfxmGpuJobDescription clear = {};
+        clear.jobType = FFXM_GPU_JOB_CLEAR_FLOAT;
+        clear.clearJobDescriptor.target = sceneChange;
+        FfxmErrorCode err = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &clear);
+        if (err != FFXM_OK) {
+            result = err;
+            unregisterAll();
+            return result;
+        }
+
         // 1. Prepare job (4-level quarter-res luminance pyramid & SCD)
         FfxmGpuJobDescription jobPrepare = {};
         jobPrepare.jobType = FFXM_GPU_JOB_COMPUTE;
@@ -217,15 +252,19 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
         jobPrepare.computeJobDescriptor.uavTextureMips[3] = 3;
         std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[3], L"rw_optical_flow_pyramid_mip3");
 
-        jobPrepare.computeJobDescriptor.uavTextures[4] = dispatchDescription->opticalFlowSCD.resource ? regFlowScd : priv->sceneChangeHist;
+        jobPrepare.computeJobDescriptor.uavTextures[4] = sceneChange;
         jobPrepare.computeJobDescriptor.uavTextureMips[4] = 0;
         std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[4], L"rw_scene_change_detection");
 
         jobPrepare.computeJobDescriptor.cbs[0] = priv->constantBuffer;
         std::wcscpy(jobPrepare.computeJobDescriptor.cbNames[0], L"cbOpticalFlow");
 
-        FfxmErrorCode err = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &jobPrepare);
-        if (err != FFXM_OK) return err;
+        err = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &jobPrepare);
+        if (err != FFXM_OK) {
+            result = err;
+            unregisterAll();
+            return result;
+        }
 
         // 2. Search job (hierarchical optical flow vectors)
         FfxmGpuJobDescription jobSearch = {};
@@ -246,21 +285,25 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
         std::wcscpy(jobSearch.computeJobDescriptor.cbNames[0], L"cbOpticalFlow");
 
         err = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &jobSearch);
-        if (err != FFXM_OK) return err;
+        if (err != FFXM_OK) {
+            result = err;
+            unregisterAll();
+            return result;
+        }
     }
 
     // Execute jobs
-    if (priv->backendInterface.fpExecuteGpuJobs) {
-        FfxmErrorCode err = priv->backendInterface.fpExecuteGpuJobs(&priv->backendInterface, dispatchDescription->commandList);
-        if (err != FFXM_OK) return err;
+    if (result == FFXM_OK && priv->backendInterface.fpExecuteGpuJobs) {
+        result = priv->backendInterface.fpExecuteGpuJobs(&priv->backendInterface, dispatchDescription->commandList);
     }
 
     // Unregister dynamic resources
-    if (priv->backendInterface.fpUnregisterResources) {
-        FfxmErrorCode err = priv->backendInterface.fpUnregisterResources(&priv->backendInterface, dispatchDescription->commandList, priv->effectContextId);
-        if (err != FFXM_OK) return err;
-    }
+    unregisterAll();
+    if (result != FFXM_OK) return result;
 
+    // Commit frame progression only after the dispatch completes cleanly.
+    priv->frameIndex++;
+    priv->firstExecution = false;
     return FFXM_OK;
 }
 
