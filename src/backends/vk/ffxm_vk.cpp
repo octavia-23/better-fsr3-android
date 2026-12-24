@@ -608,14 +608,25 @@ FfxmUInt32 findMemoryTypeIndex(VkPhysicalDevice physicalDevice, VkMemoryRequirem
     vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
 
     FfxmUInt32 bestCandidate = UINT32_MAX;
+    FfxmUInt32 hostVisibleDeviceLocalFallback = UINT32_MAX;
+    VkMemoryPropertyFlags fallbackProperties = 0;
 
     for (FfxmUInt32 i = 0; i < memProperties.memoryTypeCount; i++) {
-        if ((memRequirements.memoryTypeBits & (1 << i)) && (memProperties.memoryTypes[i].propertyFlags & requestedProperties)) {
+        if ((memRequirements.memoryTypeBits & (1u << i)) &&
+            (memProperties.memoryTypes[i].propertyFlags & requestedProperties) == requestedProperties) {
 
 #ifndef __ANDROID__
-            // if just device-local memory is requested, make sure this is the invisible heap to prevent over-subscribing the local heap
-            if (requestedProperties == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && (memProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            // On discrete GPUs, prefer a non-host-visible heap for pure device-local allocations
+            // to avoid over-subscribing BAR memory, while keeping a fallback for unified-memory
+            // GPUs and software ICDs (e.g. Lavapipe) where every heap is host-visible.
+            if (requestedProperties == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT &&
+                (memProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                if (hostVisibleDeviceLocalFallback == UINT32_MAX) {
+                    hostVisibleDeviceLocalFallback = i;
+                    fallbackProperties = memProperties.memoryTypes[i].propertyFlags;
+                }
                 continue;
+            }
 #endif
 
             bestCandidate = i;
@@ -625,6 +636,11 @@ FfxmUInt32 findMemoryTypeIndex(VkPhysicalDevice physicalDevice, VkMemoryRequirem
             if ((requestedProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (memProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
                 return bestCandidate;
         }
+    }
+
+    if (bestCandidate == UINT32_MAX && hostVisibleDeviceLocalFallback != UINT32_MAX) {
+        bestCandidate = hostVisibleDeviceLocalFallback;
+        outProperties = fallbackProperties;
     }
 
     return bestCandidate;
