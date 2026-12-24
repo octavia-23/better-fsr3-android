@@ -205,7 +205,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
@@ -285,3 +285,28 @@ jobs:
           echo "Using Lavapipe ICD: $VK_ICD_FILENAMES"
           vulkaninfo --summary || true
           ctest --test-dir build-lavapipe --output-on-failure
+
+      - name: Smoke test CMake install() and find_package(ArmASR)
+        run: |
+          set -eux
+          cmake --install build-lavapipe --prefix "$PWD/install-prefix"
+          mkdir -p consumer-smoke
+          cat > consumer-smoke/CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(arm_asr_consumer_smoke LANGUAGES CXX)
+          find_package(ArmASR 3.1.4 REQUIRED)
+          add_executable(smoke main.cpp)
+          target_link_libraries(smoke PRIVATE arm_asr::api arm_asr::backend)
+          EOF
+          cat > consumer-smoke/main.cpp << 'EOF'
+          #include <host/ffxm_fsr3upscaler.h>
+          #include <host/ffxm_frame_pacer.h>
+          #include <host/backends/vk/ffxm_vk.h>
+          int main() {
+              return sizeof(arm::FfxmFsr3UpscalerContext) > 0 &&
+                     sizeof(arm::FfxmFramePacerDescription) > 0 ? 0 : 1;
+          }
+          EOF
+          cmake -S consumer-smoke -B build-consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/install-prefix"
+          cmake --build build-consumer
+          ./build-consumer/smoke

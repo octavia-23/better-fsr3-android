@@ -581,6 +581,18 @@ FfxmCommandList ffxmGetCommandListVK(VkCommandBuffer cmdBuf)
     return reinterpret_cast<FfxmCommandList>(cmdBuf);
 }
 
+template <size_t N>
+static inline void ffxmCopyWideName(wchar_t (&dst)[N], const wchar_t* src)
+{
+    size_t i = 0;
+    if (src) {
+        for (; i + 1 < N && src[i] != L'\0'; ++i) {
+            dst[i] = src[i];
+        }
+    }
+    dst[i] = L'\0';
+}
+
 FfxmResource ffxmGetResourceVK(void* vkResource,
     FfxmResourceDescription          ffxmResDescription,
     [[maybe_unused]] wchar_t* ffxmResName,
@@ -593,7 +605,7 @@ FfxmResource ffxmGetResourceVK(void* vkResource,
 
 #ifdef _DEBUG
     if (ffxmResName) {
-        wcscpy(resource.name, ffxmResName);
+        ffxmCopyWideName(resource.name, ffxmResName);
     }
 #endif
 
@@ -2697,7 +2709,7 @@ VkSamplerAddressMode FfxmGetAddressModeVK(const FfxmAddressMode& addressMode)
 FfxmErrorCode CreateComputePipelineVK(FfxmInterface* backendInterface,
     FfxmEffect effect,
     FfxmPass pass,
-	FfxmShaderQuality qualityPreset,
+	[[maybe_unused]] FfxmShaderQuality qualityPreset,
     FfxmUInt32 permutationOptions,
     const FfxmPipelineDescription* pipelineDescription,
     FfxmUInt32 effectContextId,
@@ -2923,7 +2935,7 @@ FfxmErrorCode CreateComputePipelineVK(FfxmInterface* backendInterface,
         return FFXM_ERROR_BACKEND_API_ERROR;
     }
 
-    wcscpy(pPipelineLayout->name, pipelineDescription->name);
+    ffxmCopyWideName(pPipelineLayout->name, pipelineDescription->name);
     pPipelineLayout->effectContextId = effectContextId;
     pPipelineLayout->effect = effect;
     pPipelineLayout->pass = pass;
@@ -3055,7 +3067,7 @@ FfxmErrorCode CreateComputePipelineVK(FfxmInterface* backendInterface,
 FfxmErrorCode CreateGraphicsPipelineVK(FfxmInterface* backendInterface,
     FfxmEffect effect,
     FfxmPass pass,
-	FfxmShaderQuality qualityPreset,
+	[[maybe_unused]] FfxmShaderQuality qualityPreset,
     FfxmUInt32 permutationOptions,
     const FfxmPipelineDescription* pipelineDescription,
     FfxmUInt32 effectContextId,
@@ -3288,7 +3300,7 @@ FfxmErrorCode CreateGraphicsPipelineVK(FfxmInterface* backendInterface,
         return FFXM_ERROR_BACKEND_API_ERROR;
     }
 
-    wcscpy(pPipelineLayout->name, pipelineDescription->name);
+    ffxmCopyWideName(pPipelineLayout->name, pipelineDescription->name);
     pPipelineLayout->effectContextId = effectContextId;
     pPipelineLayout->effect = effect;
     pPipelineLayout->pass = pass;
@@ -5160,7 +5172,7 @@ FFXM_API void ffxmTestConfigurePipelineLayoutVK(
     pl.effect = effect;
     pl.pass = pass;
     if (name) {
-        wcscpy(pl.name, name);
+        ffxmCopyWideName(pl.name, name);
     }
 }
 #endif // FFXM_ENABLE_TEST_HOOKS
