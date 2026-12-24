@@ -10,6 +10,109 @@
   ],
   "passes": [
     {
+      "name": "ffxm_fsr3upscaler_prepare_inputs_pass",
+      "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass.glsl",
+      "includes": ["include/gpu", "include/gpu/fsr3upscaler"],
+      "axes": [
+        {"define": "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"}
+      ],
+      "fp16": false
+    },
+    {
+      "name": "ffxm_fsr3upscaler_luma_pyramid_pass",
+      "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid_pass.glsl",
+      "includes": ["include/gpu", "include/gpu/fsr3upscaler"],
+      "axes": [
+        {"define": "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"},
+        {"define": "FFXM_FSR3_SPD_QUADS"}
+      ],
+      "fp16": false
+    },
+    {
+      "name": "ffxm_fsr3upscaler_shading_change_pyramid_pass",
+      "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl",
+      "includes": ["include/gpu", "include/gpu/fsr3upscaler"],
+      "axes": [
+        {"define": "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"},
+        {"define": "FFXM_FSR3_SPD_QUADS"}
+      ],
+      "fp16": false
+    },
+    {
+      "name": "ffxm_fsr3upscaler_shading_change_pass",
+      "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_shading_change_pass.glsl",
+      "includes": ["include/gpu", "include/gpu/fsr3upscaler"],
+      "axes": [
+        {"define": "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"}
+      ],
+      "fp16": false
+    },
+    {
+      "name": "ffxm_fsr3upscaler_prepare_reactivity_pass",
+      "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity_pass.glsl",
+      "includes": ["include/gpu", "include/gpu/fsr3upscaler"],
+      "axes": [
+        {"define": "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"}
+      ],
+      "fp16": false
+    },
+    {
+      "name": "ffxm_fsr3upscaler_luma_instability_pass",
+      "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_luma_instability_pass.glsl",
+      "includes": ["include/gpu", "include/gpu/fsr3upscaler"],
+      "axes": [
+        {"define": "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"}
+      ],
+      "fp16": false
+    },
+    {
+      "name": "ffxm_fsr3upscaler_accumulate_pass",
+      "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass.glsl",
+      "includes": ["include/gpu", "include/gpu/fsr3upscaler"],
+      "axes": [
+        {"define": "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_SHADER_OPT_BALANCED"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_SHADER_OPT_PERFORMANCE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_SHADER_OPT_ULTRA_PERFORMANCE"}
+      ],
+      "fp16": true
+    },
+    {
       "name": "ffxm_fsr3upscaler_rcas_pass",
       "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_rcas_pass.glsl",
       "includes": ["include/gpu", "include/gpu/fsr3upscaler", "include/gpu/fsr1", "include/gpu/spd", "include/gpu/fsr2"],
@@ -50,6 +153,13 @@
         {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"}
       ],
       "fp32_fallback": true
+    },
+    {
+      "name": "ffxm_opticalflow_prepare_pass",
+      "source": "src/backends/vk/shaders/opticalflow/ffx_opticalflow_prepare_pass.glsl",
+      "includes": ["include/gpu"],
+      "axes": [],
+      "fp16": false
     },
     {
       "name": "ffxm_opticalflow_search_pass",

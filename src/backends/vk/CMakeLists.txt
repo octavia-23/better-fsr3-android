@@ -216,7 +216,8 @@ elseif(FFXM_USE_GLSL_SHADERS)
 
 	get_filename_component(FFXM_PASS_SHADER_OUTPUT_PATH ${CMAKE_CURRENT_BINARY_DIR}/../shaders/vk ABSOLUTE)
 	include_directories(${FFXM_PASS_SHADER_OUTPUT_PATH})
-	# Fall back to prebuilt headers for passes not yet covered by shader_manifest.json
+	# All FSR3, OpticalFlow, and FrameInterpolation passes are compiled via shader_manifest.json.
+	# Retain prebuilt fallback only for legacy FSR2 passes not yet migrated.
 	include_directories(${FFXM_PREBUILT_SHADERS_PATH})
 	file(MAKE_DIRECTORY ${FFXM_PASS_SHADER_OUTPUT_PATH})
 

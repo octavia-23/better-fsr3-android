@@ -178,13 +178,23 @@ def write_header(path: Path, pass_name: str, axes, blobs, suffix: str = ""):
         lines.append("};")
         lines.append("")
 
+    if axes:
+        lines.append("#if defined(_MSC_VER)")
+        lines.append("#pragma warning(push)")
+        lines.append("#pragma warning(disable: 4201)")
+        lines.append("#endif")
     lines.append(f"typedef union {key_type} {{")
-    lines.append("    struct {")
-    for axis in axes:
-        lines.append(f"        uint32_t {axis['define']} : 1;")
-    lines.append("    };")
+    if axes:
+        lines.append("    struct {")
+        for axis in axes:
+            lines.append(f"        uint32_t {axis['define']} : 1;")
+        lines.append("    };")
     lines.append("    uint32_t index;")
     lines.append(f"}} {key_type};")
+    if axes:
+        lines.append("#if defined(_MSC_VER)")
+        lines.append("#pragma warning(pop)")
+        lines.append("#endif")
     lines.append("")
 
     lines.append(f"typedef struct {info_type} {{")
@@ -255,9 +265,9 @@ def compile_pass(glslc: str, root: Path, entry: dict, output_dir: Path, fp16: bo
         "-DFFX_GLSL=1", "-DFFXM_GLSL=1",
         "-DFFXM_SPD_NO_WAVE_OPERATIONS=1", "-DFFX_SPD_NO_WAVE_OPERATIONS=1",
     ]
-    if fp16:
+    if fp16 is True:
         base_cmd += ["-DFFX_HALF=1", "-DFFXM_HALF=1"]
-    else:
+    elif fp16 is False:
         base_cmd += ["-DFFX_HALF=0", "-DFFXM_HALF=0"]
     for k, v in fixed.items():
         base_cmd.append(f"-D{k}={v}")
@@ -289,7 +299,7 @@ def compile_pass(glslc: str, root: Path, entry: dict, output_dir: Path, fp16: bo
         "unique": ordered,
         "indirection": [index_of[h] for h in indirection],
     }
-    suffix = "" if fp16 else "_fp32"
+    suffix = "" if (fp16 or not entry.get("fp32_fallback")) else "_fp32"
     out = output_dir / f"{entry['name']}{suffix}_permutations.h"
     write_header(out, entry["name"], axes, blob_set, suffix)
     return out, len(ordered), len(indirection)
@@ -315,7 +325,13 @@ def main():
     for entry in manifest["passes"]:
         if selected and entry["name"] not in selected:
             continue
-        for fp16 in ([True, False] if (args.fp32 or entry.get("fp32_fallback")) else [True]):
+        if "fp16" in entry and not entry.get("fp32_fallback"):
+            modes = [True if entry["fp16"] else False]
+        elif args.fp32 or entry.get("fp32_fallback"):
+            modes = [True, False]
+        else:
+            modes = [True]
+        for fp16 in modes:
             out, unique_count, total = compile_pass(args.glslc, root, entry, output_dir, fp16)
             print(f"{out.name}: {unique_count} unique / {total} permutations")
     return 0
