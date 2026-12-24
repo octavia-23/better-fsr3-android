@@ -112,10 +112,8 @@ DepthExtents FindDepthExtents(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
 FfxFloat32x2 DilateMotionVector(FfxInt32x2 iPxPos, const DepthExtents depthExtents)
 {
 #if FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS
-    const FfxInt32x2 iSamplePos       = iPxPos;
     const FfxInt32x2 iMotionVectorPos = depthExtents.fNearestCoord;
 #else
-    const FfxInt32x2 iSamplePos       = ComputeHrPosFromLrPos(iPxPos);
     const FfxInt32x2 iMotionVectorPos = ComputeHrPosFromLrPos(depthExtents.fNearestCoord);
 #endif
 

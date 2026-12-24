@@ -77,8 +77,6 @@ FfxFloat32 ComputeMotionDivergence(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector,
     const FfxFloat32 fReprojectedVelocity = Get4KVelocity(fReprojectedMotionVector);
     const FfxFloat32 f4KVelocity = Get4KVelocity(fMotionVector);
 
-    const FfxFloat32 fMaxLen = max(length(fMotionVector), length(fReprojectedMotionVector));
-
     const FfxFloat32 fNucleusDepthInMeters = GetViewSpaceDepthInMeters(fReprojectedDepth);
     const FfxFloat32 fCurrentDepthInMeters = GetViewSpaceDepthInMeters(fCurrentDepthSample);
 
