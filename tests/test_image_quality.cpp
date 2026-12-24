@@ -498,6 +498,9 @@ void runReactiveMaskChecks(VkDeviceContext& devContext, const VkPhysicalDeviceMe
 void runMultiFrameGenerationChecks(VkDeviceContext& devContext, const VkPhysicalDeviceMemoryProperties& memProps,
                                    VkQueue queue, VkCommandBuffer cmdBuffer);
 
+void runMultiFrameGenStressChecks(VkDeviceContext& devContext, const VkPhysicalDeviceMemoryProperties& memProps,
+                                  VkQueue queue, VkCommandBuffer cmdBuffer);
+
 float HalfToFloat(uint16_t h) {
     uint32_t sign = (h & 0x8000u) << 16;
     uint32_t exp  = (h >> 10) & 0x1Fu;
@@ -533,12 +536,15 @@ int main(int argc, char** argv)
     bool dynResOnly = false;
     bool reactiveOnly = false;
     bool mfgOnly = false;
+    bool mfgStressOnly = false;
     const char* modeLabel = "Quality (9-tap)";
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "framegen") == 0) {
             frameGenOnly = true;
         } else if (std::strcmp(argv[i], "mfg") == 0) {
             mfgOnly = true;
+        } else if (std::strcmp(argv[i], "mfgstress") == 0) {
+            mfgStressOnly = true;
         } else if (std::strcmp(argv[i], "hdr") == 0) {
             hdrOnly = true;
         } else if (std::strcmp(argv[i], "dynres") == 0) {
@@ -771,6 +777,8 @@ int main(int argc, char** argv)
         runFrameGenerationChecks(devContext, memProps, queue, cmdBuffer);
     } else if (mfgOnly) {
         runMultiFrameGenerationChecks(devContext, memProps, queue, cmdBuffer);
+    } else if (mfgStressOnly) {
+        runMultiFrameGenStressChecks(devContext, memProps, queue, cmdBuffer);
     } else if (hdrOnly) {
         runHdrChecks(devContext, memProps, queue, cmdBuffer);
     } else if (dynResOnly) {
@@ -2253,6 +2261,272 @@ void runMultiFrameGenerationChecks(VkDeviceContext& devContext, const VkPhysical
         }
     }
     DestroyBuffer(device, &readbackOutput);
+}
+
+void runMultiFrameGenStressChecks(VkDeviceContext& devContext, const VkPhysicalDeviceMemoryProperties& memProps,
+                                  VkQueue queue, VkCommandBuffer cmdBuffer)
+{
+    using namespace arm;
+    const VkDevice device = devContext.vkDevice;
+    const VkPhysicalDevice selectedGpu = devContext.vkPhysicalDevice;
+    const VkImageUsageFlags uavUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    constexpr uint32_t width = 640;
+    constexpr uint32_t height = 360;
+    constexpr uint32_t mvW = width / 2;
+    constexpr uint32_t mvH = height / 2;
+    constexpr uint32_t flowW = (width + 3) / 4;
+    constexpr uint32_t flowH = (height + 3) / 4;
+    constexpr int sourceFrames = 60;
+    constexpr int resetFrame = 30;
+
+    const size_t colorBytes = size_t(width) * height * 8; // RGBA16F
+    const size_t mvBytes = size_t(mvW) * mvH * 4;         // RG16F
+    const size_t depthBytes = size_t(mvW) * mvH * 4;      // R32F / R32U
+
+    VulkanTestBuffer upColor, upMv, upDepth, upPacked, rbOut;
+    HARNESS_CHECK(CreateBuffer(device, memProps, colorBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &upColor));
+    HARNESS_CHECK(CreateBuffer(device, memProps, mvBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &upMv));
+    HARNESS_CHECK(CreateBuffer(device, memProps, depthBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &upDepth));
+    HARNESS_CHECK(CreateBuffer(device, memProps, depthBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &upPacked));
+    HARNESS_CHECK(CreateBuffer(device, memProps, colorBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &rbOut));
+
+    std::vector<uint16_t> colorBuf(size_t(width) * height * 4);
+    std::vector<uint16_t> prevColorBuf(size_t(width) * height * 4);
+    std::vector<uint16_t> mvBuf(size_t(mvW) * mvH * 2);
+    std::vector<float> depthBuf(size_t(mvW) * mvH);
+    std::vector<uint32_t> packedBuf(size_t(mvW) * mvH);
+
+    for (uint32_t mult : {2u, 3u, 4u}) {
+        std::cout << "\n--- MFG Stress Test: " << mult << "x (" << width << "x" << height
+                  << " RGBA16F, " << sourceFrames << " source frames, cut at frame " << resetFrame << ") ---" << std::endl;
+
+        std::vector<uint8_t> memory(ffxmGetScratchMemorySizeVK(selectedGpu, 2));
+        FfxmInterface fg = {};
+        HARNESS_CHECK(ffxmGetInterfaceVK(&fg, ffxmGetDeviceVK(&devContext), memory.data(), memory.size(), 2) == FFXM_OK);
+        auto flow = std::make_unique<FfxmOpticalflowContext>();
+        auto interp = std::make_unique<FfxmFrameInterpolationContext>();
+        FfxmOpticalflowContextDescription ofDesc = {0, {width, height}, fg};
+        FfxmFrameInterpolationContextDescription fiDesc = {0, {width, height}, fg};
+        HARNESS_CHECK(ffxmOpticalflowContextCreate(flow.get(), &ofDesc) == FFXM_OK);
+        HARNESS_CHECK(ffxmFrameInterpolationContextCreate(interp.get(), &fiDesc) == FFXM_OK);
+
+        enum Target { Color, Depth, Motion, PackedDepth, Flow, Result, Scd, Count };
+        VulkanTestImage images[Count] = {};
+        FfxmResource resources[Count] = {};
+        auto make = [&](Target id, uint32_t w, uint32_t h, VkFormat fmt, FfxmSurfaceFormat sfmt) {
+            HARNESS_CHECK(CreateImage(device, memProps, w, h, fmt, uavUsage, &images[id]));
+            FfxmResourceDescription d = {FFXM_RESOURCE_TYPE_TEXTURE2D, sfmt, w, h, 1, 1,
+                                         FFXM_RESOURCE_FLAGS_NONE, FFXM_RESOURCE_USAGE_UAV};
+            resources[id] = ffxmGetResourceVK(images[id].image, d, nullptr, FFXM_RESOURCE_STATE_UNORDERED_ACCESS);
+        };
+        make(Color, width, height, VK_FORMAT_R16G16B16A16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+        make(Depth, mvW, mvH, VK_FORMAT_R32_SFLOAT, FFXM_SURFACE_FORMAT_R32_FLOAT);
+        make(Motion, mvW, mvH, VK_FORMAT_R16G16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16_FLOAT);
+        make(PackedDepth, mvW, mvH, VK_FORMAT_R32_UINT, FFXM_SURFACE_FORMAT_R32_UINT);
+        make(Flow, flowW, flowH, VK_FORMAT_R16G16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16_FLOAT);
+        make(Result, width, height, VK_FORMAT_R16G16B16A16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+        make(Scd, 1, 1, VK_FORMAT_R32_UINT, FFXM_SURFACE_FORMAT_R32_UINT);
+
+        const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        uint64_t generatedFrames = 0;
+        uint64_t nanCount = 0;
+        double maxFrameDelta = 0.0;
+        uint64_t monotonicPass = 0, monotonicTotal = 0;
+
+        for (int frame = 0; frame < sourceFrames; ++frame) {
+            const bool isCut = (frame == 0 || frame == resetFrame);
+            const float scrollX = (frame >= resetFrame ? float(frame - resetFrame) * 6.0f + 180.0f : float(frame) * 6.0f);
+            const float mvUvX = isCut ? 0.0f : (-6.0f / float(width));
+
+            // Render textured checkerboard + moving bright foreground box (creates real disocclusions)
+            const int boxX = int((frame * 5) % (width - 96));
+            const int boxY = int(height / 2 - 48);
+            for (uint32_t y = 0; y < height; ++y) {
+                for (uint32_t x = 0; x < width; ++x) {
+                    const bool inBox = (int(x) >= boxX && int(x) < boxX + 96 && int(y) >= boxY && int(y) < boxY + 96);
+                    float r, g, b;
+                    if (inBox) {
+                        r = 0.95f; g = 0.35f; b = 0.15f;
+                    } else {
+                        const bool c = (((int(x + scrollX) / 24) + (int(y) / 24)) & 1) != 0;
+                        r = c ? 0.72f : 0.16f;
+                        g = c ? 0.76f : 0.22f;
+                        b = c ? 0.82f : 0.30f;
+                    }
+                    const size_t i = (size_t(y) * width + x) * 4;
+                    colorBuf[i + 0] = FloatToHalf(r);
+                    colorBuf[i + 1] = FloatToHalf(g);
+                    colorBuf[i + 2] = FloatToHalf(b);
+                    colorBuf[i + 3] = FloatToHalf(1.0f);
+                }
+            }
+            for (uint32_t y = 0; y < mvH; ++y) {
+                for (uint32_t x = 0; x < mvW; ++x) {
+                    const int fx = int(x * 2), fy = int(y * 2);
+                    const bool inBox = (fx >= boxX && fx < boxX + 96 && fy >= boxY && fy < boxY + 96);
+                    const float d = inBox ? 0.25f : 0.75f;
+                    const size_t idx = size_t(y) * mvW + x;
+                    depthBuf[idx] = d;
+                    std::memcpy(&packedBuf[idx], &d, sizeof(uint32_t));
+                    mvBuf[idx * 2 + 0] = FloatToHalf(inBox && !isCut ? (-5.0f / float(width)) : mvUvX);
+                    mvBuf[idx * 2 + 1] = FloatToHalf(0.0f);
+                }
+            }
+
+            std::memcpy(upColor.mapped, colorBuf.data(), colorBytes);
+            std::memcpy(upMv.mapped, mvBuf.data(), mvBytes);
+            std::memcpy(upDepth.mapped, depthBuf.data(), depthBytes);
+            std::memcpy(upPacked.mapped, packedBuf.data(), depthBytes);
+
+            double prevDiffFromPrev = -1.0;
+            for (uint32_t k = 1; k < mult; ++k) {
+                const float t = static_cast<float>(k) / static_cast<float>(mult);
+                const bool skipHistory = (k < mult - 1u);
+                const bool runOf = (k == 1u);
+
+                VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                HARNESS_CHECK(s_pfnBeginCommandBuffer(cmdBuffer, &begin) == VK_SUCCESS);
+
+                auto barrier = [&](Target id, VkImageLayout oldL, VkImageLayout newL, VkAccessFlags src, VkAccessFlags dst) {
+                    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    b.image = images[id].image;
+                    b.subresourceRange = range;
+                    b.oldLayout = oldL; b.newLayout = newL;
+                    b.srcAccessMask = src; b.dstAccessMask = dst;
+                    s_pfnCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+                };
+
+                if (k == 1u) {
+                    const VkImageLayout oldL = (frame == 0) ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
+                    for (Target id : {Color, Depth, Motion, PackedDepth}) {
+                        barrier(id, oldL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+                    }
+                    auto copy = [&](VkBuffer src, Target id, uint32_t w, uint32_t h) {
+                        VkBufferImageCopy r = {};
+                        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        r.imageExtent = {w, h, 1};
+                        s_pfnCmdCopyBufferToImage(cmdBuffer, src, images[id].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+                    };
+                    copy(upColor.buffer, Color, width, height);
+                    copy(upMv.buffer, Motion, mvW, mvH);
+                    copy(upDepth.buffer, Depth, mvW, mvH);
+                    copy(upPacked.buffer, PackedDepth, mvW, mvH);
+                    for (Target id : {Color, Depth, Motion, PackedDepth}) {
+                        barrier(id, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                    }
+                    if (frame == 0) {
+                        for (Target id : {Flow, Result, Scd}) {
+                            barrier(id, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+                        }
+                    }
+                }
+
+                if (runOf) {
+                    FfxmOpticalflowDispatchDescription of = {};
+                    of.commandList = ffxmGetCommandListVK(cmdBuffer);
+                    of.color = resources[Color];
+                    of.opticalFlowVector = resources[Flow];
+                    of.opticalFlowSCD = resources[Scd];
+                    of.reset = isCut;
+                    HARNESS_CHECK(ffxmOpticalflowContextDispatch(flow.get(), &of) == FFXM_OK);
+                }
+
+                FfxmFrameInterpolationDispatchDescription fi = {};
+                fi.commandList = ffxmGetCommandListVK(cmdBuffer);
+                fi.currentBackBuffer = resources[Color];
+                fi.currentInterpolatedOutput = resources[Result];
+                fi.opticalFlowVector = resources[Flow];
+                fi.dilatedDepth = resources[Depth];
+                fi.dilatedMotionVectors = resources[Motion];
+                fi.reconstructedPrevNearestDepth = resources[PackedDepth];
+                fi.sceneChangeDetection = resources[Scd];
+                fi.interpolationTime = t;
+                fi.reset = isCut;
+                fi.skipHistoryUpdate = skipHistory;
+                fi.cameraNear = 0.1f;
+                fi.cameraFar = 200.0f;
+                HARNESS_CHECK(ffxmFrameInterpolationContextDispatch(interp.get(), &fi) == FFXM_OK);
+
+                barrier(Result, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                VkBufferImageCopy r = {};
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r.imageExtent = {width, height, 1};
+                s_pfnCmdCopyImageToBuffer(cmdBuffer, images[Result].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                          rbOut.buffer, 1, &r);
+                barrier(Result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+
+                HARNESS_CHECK(s_pfnEndCommandBuffer(cmdBuffer) == VK_SUCCESS);
+                VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                submit.commandBufferCount = 1;
+                submit.pCommandBuffers = &cmdBuffer;
+                HARNESS_CHECK(s_pfnQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+                HARNESS_CHECK(s_pfnQueueWaitIdle(queue) == VK_SUCCESS);
+
+                const uint16_t* px = static_cast<const uint16_t*>(rbOut.mapped);
+                bool visible = false;
+                double diffFromPrev = 0.0;
+                double diffFromCurr = 0.0;
+                for (size_t i = 0; i < size_t(width) * height; ++i) {
+                    const float rf = HalfToFloat(px[i * 4 + 0]);
+                    const float gf = HalfToFloat(px[i * 4 + 1]);
+                    const float bf = HalfToFloat(px[i * 4 + 2]);
+                    if (!std::isfinite(rf) || !std::isfinite(gf) || !std::isfinite(bf)) {
+                        ++nanCount;
+                        continue;
+                    }
+                    if (rf > 0.01f || gf > 0.01f || bf > 0.01f) visible = true;
+                    if (!isCut) {
+                        const float pr = HalfToFloat(prevColorBuf[i * 4 + 0]);
+                        const float cr = HalfToFloat(colorBuf[i * 4 + 0]);
+                        diffFromPrev += std::fabs(rf - pr);
+                        diffFromCurr += std::fabs(rf - cr);
+                    }
+                }
+                HARNESS_CHECK(visible);
+                ++generatedFrames;
+
+                if (!isCut) {
+                    const double meanPrev = diffFromPrev / double(size_t(width) * height);
+                    const double meanCurr = diffFromCurr / double(size_t(width) * height);
+                    maxFrameDelta = std::max(maxFrameDelta, std::min(meanPrev, meanCurr));
+                    if (prevDiffFromPrev >= 0.0) {
+                        ++monotonicTotal;
+                        if (meanPrev > prevDiffFromPrev - 1e-4) ++monotonicPass;
+                    }
+                    prevDiffFromPrev = meanPrev;
+                }
+            }
+            prevColorBuf = colorBuf;
+        }
+
+        const double monoRate = monotonicTotal ? (double(monotonicPass) / double(monotonicTotal)) * 100.0 : 100.0;
+        std::cout << "  " << mult << "x RESULT: " << generatedFrames << " generated frames, "
+                  << nanCount << " non-finite pixels, maxMinDelta=" << std::fixed << std::setprecision(4) << maxFrameDelta
+                  << ", monotonic=" << std::setprecision(1) << monoRate << "%" << std::endl;
+        HARNESS_CHECK(nanCount == 0);
+        HARNESS_CHECK(generatedFrames == uint64_t(sourceFrames) * (mult - 1u));
+        HARNESS_CHECK(maxFrameDelta < 0.35);
+        HARNESS_CHECK(monoRate >= 98.0);
+
+        HARNESS_CHECK(ffxmFrameInterpolationContextDestroy(interp.get()) == FFXM_OK);
+        HARNESS_CHECK(ffxmOpticalflowContextDestroy(flow.get()) == FFXM_OK);
+        for (auto& img : images) DestroyImage(device, &img);
+    }
+
+    DestroyBuffer(device, &upColor); DestroyBuffer(device, &upMv);
+    DestroyBuffer(device, &upDepth); DestroyBuffer(device, &upPacked); DestroyBuffer(device, &rbOut);
 }
 
 } // namespace

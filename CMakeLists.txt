@@ -219,8 +219,9 @@ if(BUILD_TESTING)
     add_test(NAME test_dynamic_resolution COMMAND test_image_quality dynres)
     add_test(NAME test_reactive_mask COMMAND test_image_quality reactive)
     add_test(NAME test_multi_frame_gen COMMAND test_image_quality mfg)
+    add_test(NAME test_mfg_stress COMMAND test_image_quality mfgstress)
     set_tests_properties(test_image_quality test_image_performance test_image_spd_quads test_frame_generation
-                         test_hdr_upscaling test_dynamic_resolution test_reactive_mask test_multi_frame_gen
+                         test_hdr_upscaling test_dynamic_resolution test_reactive_mask test_multi_frame_gen test_mfg_stress
                          PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
