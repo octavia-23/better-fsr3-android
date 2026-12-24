@@ -20,7 +20,7 @@ struct FrameInterpolationConstants {
     uint32_t uHudLessValid;
     uint32_t uSceneChangeValid;
     uint32_t uSceneChangeThreshold;
-    uint32_t uPadding;
+    uint32_t uSkipHistoryUpdate;
 };
 
 struct FfxmFrameInterpolationContext_Private {

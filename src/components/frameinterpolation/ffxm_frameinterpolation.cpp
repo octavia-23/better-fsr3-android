@@ -201,6 +201,7 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
         ((priv->contextDescription.maxDisplaySize.width + 31) / 32) *
         ((priv->contextDescription.maxDisplaySize.height + 31) / 32));
     constants.uSceneChangeThreshold = std::max(4u, scdTiles * 3u / 100u);
+    constants.uSkipHistoryUpdate = dispatchDescription->skipHistoryUpdate ? 1u : 0u;
 
     priv->constantBuffer.num32BitEntries = static_cast<uint32_t>(sizeof(FrameInterpolationConstants) / sizeof(uint32_t));
     std::memcpy(priv->constantBuffer.data, &constants, sizeof(FrameInterpolationConstants));
@@ -298,10 +299,12 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     unregisterAll();
     if (result != FFXM_OK) return result;
 
-    // Commit frame progression only after the dispatch completes cleanly.
-    priv->historyIndex = 1 - priv->historyIndex;
-    priv->frameIndex++;
-    priv->firstExecution = false;
+    // Commit frame progression only after the dispatch completes cleanly and history was updated.
+    if (!dispatchDescription->skipHistoryUpdate) {
+        priv->historyIndex = 1 - priv->historyIndex;
+        priv->frameIndex++;
+        priv->firstExecution = false;
+    }
     return FFXM_OK;
 }
 

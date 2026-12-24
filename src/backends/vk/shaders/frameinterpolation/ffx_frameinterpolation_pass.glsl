@@ -32,7 +32,7 @@ layout (set = 0, binding = 8, std140) uniform cbFrameInterpolation_t {
     uint  uHudLessValid;
     uint  uSceneChangeValid;
     uint  uSceneChangeThreshold;
-    uint  uPadding;
+    uint  uSkipHistoryUpdate;
 } cbFrameInterpolation;
 
 layout (set = 0, binding = 9) uniform texture2D r_hud_less_color;
@@ -66,7 +66,11 @@ void main()
         : currWithUi;
 
     // History ping-pong: write this frame's HUD-less color directly instead of a full-screen copy.
-    imageStore(rw_history_color, pos, currScene);
+    // For multi-frame generation (3x/4x), intermediate sub-frames set uSkipHistoryUpdate = 1
+    // so every generated frame reads the same (prev, curr) pair before the final sub-frame commits.
+    if (cbFrameInterpolation.uSkipHistoryUpdate == 0u) {
+        imageStore(rw_history_color, pos, currScene);
+    }
 
     // Reset, camera jump, or widespread scene change: pass current frame through unchanged.
     bool sceneChange = (cbFrameInterpolation.uSceneChangeValid != 0u) &&

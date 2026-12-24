@@ -73,6 +73,10 @@ typedef struct FfxmFrameInterpolationDispatchDescription {
     float            cameraNear;
     float            cameraFar;
     uint32_t         depthFlags; // Combination of FfxmFrameInterpolationDepthFlagBits
+    /// When true, interpolates using the current (prev, curr) history pair without overwriting
+    /// historyColor or advancing historyIndex. Set true on intermediate frames of 3x/4x MFG
+    /// (e.g. t=1/3 for 3x; t=0.25, 0.50 for 4x), and false on the final generated frame.
+    bool             skipHistoryUpdate;
 } FfxmFrameInterpolationDispatchDescription;
 
 typedef struct FFXM_ALIGNAS(8) FfxmFrameInterpolationContext {

@@ -39,7 +39,8 @@ public:
         uint32_t targetDisplayFps     = 120;           // 120 Hz presentation (e.g. 60 FPS engine -> 120 FPS display)
         uint64_t targetFrameTimeNs    = 8333333ull;    // 1,000,000,000 / targetDisplayFps (~8.333 ms)
         bool     enableGpuPacingLock  = true;          // Prevent CPU from drifting > 1 VSYNC ahead
-        float    interpolationTime    = 0.5f;          // Sub-frame interpolation ratio [0.0, 1.0]
+        float    interpolationTime    = 0.5f;          // Sub-frame interpolation ratio [0.0, 1.0] (used when multiplier == 2)
+        uint32_t multiplier           = 2;             // Total frame multiplier: 2 (2x), 3 (3x), or 4 (4x)
         bool     useDecoupledPacer    = false;         // Use library FfxmFramePacer thread when true
         FfxmFramePacingMode pacingMode = FFXM_FRAME_PACING_MODE_DISPLAY_TIMING;
     };
@@ -238,7 +239,10 @@ public:
             }
         }
 
-        // Dispatch Frame Interpolation if context provided
+        const uint32_t mult = (config_.multiplier < 2u) ? 2u : (config_.multiplier > 4u ? 4u : config_.multiplier);
+        const uint32_t interpCount = mult - 1u;
+
+        // Dispatch Frame Interpolation (1x for 2x FG, 2x for 3x MFG, 3x for 4x MFG)
         if (fiContext_ && input.commandList &&
             input.currentRealFrameColor.resource &&
             input.interpolatedOutput.resource &&
@@ -246,21 +250,25 @@ public:
             input.dilatedMotionVectors.resource &&
             input.reconstructedPrevNearestDepth.resource)
         {
-            FfxmFrameInterpolationDispatchDescription fiDesc = {};
-            fiDesc.commandList = input.commandList;
-            fiDesc.currentBackBuffer = input.currentRealFrameColor;
-            fiDesc.currentInterpolatedOutput = input.interpolatedOutput;
-            fiDesc.opticalFlowVector = input.opticalFlowOutput;
-            fiDesc.dilatedDepth = input.dilatedDepth;
-            fiDesc.dilatedMotionVectors = input.dilatedMotionVectors;
-            fiDesc.reconstructedPrevNearestDepth = input.reconstructedPrevNearestDepth;
-            fiDesc.interpolationTime = config_.interpolationTime;
-            fiDesc.reset = false;
-            FfxmErrorCode err = ffxmFrameInterpolationContextDispatch(fiContext_, &fiDesc);
-            if (err != FFXM_OK) {
-                result.status = err;
-                presentRealOnly(result);
-                return result;
+            for (uint32_t k = 1u; k <= interpCount; ++k) {
+                FfxmFrameInterpolationDispatchDescription fiDesc = {};
+                fiDesc.commandList = input.commandList;
+                fiDesc.currentBackBuffer = input.currentRealFrameColor;
+                fiDesc.currentInterpolatedOutput = input.interpolatedOutput;
+                fiDesc.opticalFlowVector = input.opticalFlowOutput;
+                fiDesc.dilatedDepth = input.dilatedDepth;
+                fiDesc.dilatedMotionVectors = input.dilatedMotionVectors;
+                fiDesc.reconstructedPrevNearestDepth = input.reconstructedPrevNearestDepth;
+                fiDesc.interpolationTime = (mult == 2u) ? config_.interpolationTime
+                                                        : (static_cast<float>(k) / static_cast<float>(mult));
+                fiDesc.reset = false;
+                fiDesc.skipHistoryUpdate = (k < interpCount);
+                FfxmErrorCode err = ffxmFrameInterpolationContextDispatch(fiContext_, &fiDesc);
+                if (err != FFXM_OK) {
+                    result.status = err;
+                    presentRealOnly(result);
+                    return result;
+                }
             }
         }
 
@@ -275,32 +283,36 @@ public:
 
         // 2 & 3. Present Interpolated + Real frames (decoupled pacer thread or synchronous fallback)
         if (pacer_) {
-            FfxmFramePacerItem interpItem = { stats_.totalSourceFrames, true, nullptr };
-            FfxmFramePacerItem realItem   = { stats_.totalSourceFrames, false, nullptr };
-            FfxmErrorCode errI = ffxmFramePacerSubmit(pacer_, &interpItem);
+            FfxmErrorCode lastErr = FFXM_OK;
+            bool anyInterp = false;
+            for (uint32_t k = 0u; k < interpCount; ++k) {
+                FfxmFramePacerItem interpItem = { stats_.totalSourceFrames, true, nullptr };
+                FfxmErrorCode errI = ffxmFramePacerSubmit(pacer_, &interpItem);
+                if (errI == FFXM_OK) anyInterp = true;
+                else if (lastErr == FFXM_OK) lastErr = errI;
+            }
+            FfxmFramePacerItem realItem = { stats_.totalSourceFrames, false, nullptr };
             FfxmErrorCode errR = ffxmFramePacerSubmit(pacer_, &realItem);
-            result.interpolatedFramePresented = (errI == FFXM_OK);
+            if (errR != FFXM_OK && lastErr == FFXM_OK) lastErr = errR;
+            result.interpolatedFramePresented = anyInterp;
             result.realFramePresented = (errR == FFXM_OK);
-            result.status = (errI == FFXM_OK && errR == FFXM_OK) ? FFXM_OK : (errI != FFXM_OK ? errI : errR);
+            result.status = lastErr;
             return result;
         }
 
-        // 2. Pace & Present Interpolated Frame (Slot 1 of 2:1 sequence)
-        paceToNextCadenceTick();
-
-        uint32_t interpImageIndex = 0;
-        if (!sync_->beginFrame(&interpImageIndex)) {
-            result.status = FFXM_ERROR_BACKEND_API_ERROR;
-            return result;
+        // 2. Pace & Present Interpolated Frames
+        for (uint32_t k = 0u; k < interpCount; ++k) {
+            paceToNextCadenceTick();
+            uint32_t interpImageIndex = 0;
+            if (!sync_->beginFrame(&interpImageIndex) || !sync_->endFrame(interpImageIndex)) {
+                result.status = FFXM_ERROR_BACKEND_API_ERROR;
+                return result;
+            }
+            recordPresentationInterval();
+            stats_.totalInterpolatedPresents++;
+            stats_.totalPresents++;
+            result.interpolatedFramePresented = true;
         }
-        if (!sync_->endFrame(interpImageIndex)) {
-            result.status = FFXM_ERROR_BACKEND_API_ERROR;
-            return result;
-        }
-        recordPresentationInterval();
-        stats_.totalInterpolatedPresents++;
-        stats_.totalPresents++;
-        result.interpolatedFramePresented = true;
 
         // 3. Pace & Present Real Frame (Slot 2 of 2:1 sequence)
         paceToNextCadenceTick();
