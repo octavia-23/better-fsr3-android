@@ -71,11 +71,14 @@ add_custom_command(
         ${FSR3_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
+        -DFFXM_FSR3_SPD_QUADS={0,1}
         -name=ffxm_fsr3upscaler_luma_pyramid_pass
         -output=${FSR3_REL_OUTPUT}
         ${FSR3_REL_SHADER_LUMA}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${FSR3_LUMA_PYRAMID_SHADER}
+            "${FFXM_GPU_PATH}/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h"
+            "${FFXM_GPU_PATH}/spd/ffxm_spd.h"
     COMMENT "Compiling FSR3 Compute Luminance Pyramid shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -99,11 +102,14 @@ add_custom_command(
         ${FSR3_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
+        -DFFXM_FSR3_SPD_QUADS={0,1}
         -name=ffxm_fsr3upscaler_shading_change_pyramid_pass
         -output=${FSR3_REL_OUTPUT}
         ${FSR3_REL_SHADER_SHADING_CHANGE}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${FSR3_SHADING_CHANGE_PYRAMID_SHADER}
+            "${FFXM_GPU_PATH}/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h"
+            "${FFXM_GPU_PATH}/spd/ffxm_spd.h"
     COMMENT "Compiling FSR3 Compute Shading Change Pyramid shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -187,7 +193,7 @@ add_custom_command(
         -output=${FSR3_REL_OUTPUT}
         ${FSR3_REL_SHADER_LUMA_INSTABILITY}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${FSR3_LUMA_INSTABILITY_SHADER}
+    DEPENDS ${FSR3_LUMA_INSTABILITY_SHADER} "${FFXM_GPU_PATH}/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
     COMMENT "Compiling FSR3 Compute Luma Instability shader permutations with FidelityFX-SC..."
     VERBATIM
 )

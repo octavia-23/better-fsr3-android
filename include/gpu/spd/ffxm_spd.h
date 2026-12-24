@@ -575,7 +575,7 @@ void SpdDownsample(FfxUInt32x2 workGroupID, FfxUInt32 localInvocationIndex, FfxU
 //                                                       PACKED VERSION
 //==============================================================================================================================
 
-#if FFXM_HALF
+#if FFXM_HALF && !defined(FFXM_SPD_FP32_ONLY)
 
 #if defined(FFXM_GLSL)
 #extension GL_EXT_shader_subgroup_extended_types_float16:require
@@ -1009,5 +1009,5 @@ void SpdDownsampleH(FfxUInt32x2 workGroupID, FfxUInt32 localInvocationIndex, Ffx
     SpdDownsampleH(workGroupID + workGroupOffset, localInvocationIndex, mips, numWorkGroups, slice);
 }
 
-#endif // #if FFXM_HALF
+#endif // packed SPD
 #endif // #if defined(FFXM_GPU)

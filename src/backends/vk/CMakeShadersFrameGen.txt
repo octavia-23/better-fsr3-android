@@ -71,6 +71,7 @@ if(EXISTS "${FI_INTERPOLATE_SHADER}")
             ${FRAMEGEN_BASE_ARGS}
             ${FRAMEGEN_GLSL_BASE_ARGS}
             "-I${FRAMEGEN_REL_GPU_PATH}"
+            -DFFXM_FI_RGBA8_OUTPUT={0,1}
             -name=ffxm_frameinterpolation_pass
             -output=${FRAMEGEN_REL_OUTPUT}
             ${FI_REL_SHADER_INTERPOLATE}

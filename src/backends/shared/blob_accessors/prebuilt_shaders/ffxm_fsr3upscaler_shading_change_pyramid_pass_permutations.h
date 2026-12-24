@@ -1,3 +1,4 @@
+#include "ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7.h"
 #include "ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d.h"
 
 typedef union ffxm_fsr3upscaler_shading_change_pyramid_pass_PermutationKey {
@@ -8,6 +9,7 @@ typedef union ffxm_fsr3upscaler_shading_change_pyramid_pass_PermutationKey {
         uint32_t FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS : 1;
         uint32_t FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH : 1;
         uint32_t FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING : 1;
+        uint32_t FFXM_FSR3_SPD_QUADS : 1;
     };
     uint32_t index;
 } ffxm_fsr3upscaler_shading_change_pyramid_pass_PermutationKey;
@@ -67,6 +69,70 @@ typedef struct ffxm_fsr3upscaler_shading_change_pyramid_pass_PermutationInfo {
 } ffxm_fsr3upscaler_shading_change_pyramid_pass_PermutationInfo;
 
 static const uint32_t g_ffxm_fsr3upscaler_shading_change_pyramid_pass_IndirectionTable[] = {
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
     0,
     0,
     0,
@@ -134,6 +200,7 @@ static const uint32_t g_ffxm_fsr3upscaler_shading_change_pyramid_pass_Indirectio
 };
 
 static const ffxm_fsr3upscaler_shading_change_pyramid_pass_PermutationInfo g_ffxm_fsr3upscaler_shading_change_pyramid_pass_PermutationInfo[] = {
+    { g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_size, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_data, 2, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_CBVResourceNames, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_CBVResourceBindings, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_CBVResourceCounts, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_CBVResourceSets, 4, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_TextureSRVResourceNames, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_TextureSRVResourceBindings, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_TextureSRVResourceCounts, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_TextureSRVResourceSets, 7, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_TextureUAVResourceNames, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_TextureUAVResourceBindings, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_TextureUAVResourceCounts, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_8edfcdbf75c429a245fbe8dcba9af4a7_TextureUAVResourceSets, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, },
     { g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_size, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_data, 2, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_CBVResourceNames, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_CBVResourceBindings, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_CBVResourceCounts, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_CBVResourceSets, 4, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_TextureSRVResourceNames, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_TextureSRVResourceBindings, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_TextureSRVResourceCounts, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_TextureSRVResourceSets, 7, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_TextureUAVResourceNames, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_TextureUAVResourceBindings, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_TextureUAVResourceCounts, g_ffxm_fsr3upscaler_shading_change_pyramid_pass_209dd5223fc98e13664ede181115cf8d_TextureUAVResourceSets, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, },
 };
 

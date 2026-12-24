@@ -1,0 +1,71 @@
+{
+  "comment": "Cross-platform GLSL->SPIR-V permutation manifest compiled by tools/compile_glsl_shaders.py with glslc.",
+  "common_axes": [
+    "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE",
+    "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT",
+    "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS",
+    "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS",
+    "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH",
+    "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"
+  ],
+  "passes": [
+    {
+      "name": "ffxm_fsr3upscaler_rcas_pass",
+      "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_rcas_pass.glsl",
+      "includes": ["include/gpu", "include/gpu/fsr3upscaler", "include/gpu/fsr1", "include/gpu/spd", "include/gpu/fsr2"],
+      "axes": [
+        {"define": "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"}
+      ],
+      "fp32_fallback": true
+    },
+    {
+      "name": "ffxm_fsr3upscaler_autogen_reactive_pass",
+      "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_autogen_reactive_pass.glsl",
+      "includes": ["include/gpu", "include/gpu/fsr3upscaler", "include/gpu/fsr1", "include/gpu/spd", "include/gpu/fsr2"],
+      "axes": [
+        {"define": "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"}
+      ],
+      "fp32_fallback": true
+    },
+    {
+      "name": "ffxm_fsr3upscaler_debug_view_pass",
+      "source": "src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_debug_view_pass.glsl",
+      "includes": ["include/gpu", "include/gpu/fsr3upscaler", "include/gpu/fsr1", "include/gpu/spd", "include/gpu/fsr2"],
+      "axes": [
+        {"define": "FFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"}
+      ],
+      "fp32_fallback": true
+    },
+    {
+      "name": "ffxm_opticalflow_search_pass",
+      "source": "src/backends/vk/shaders/opticalflow/ffx_opticalflow_search_pass.glsl",
+      "includes": ["include/gpu"],
+      "axes": [],
+      "fp32_fallback": true
+    },
+    {
+      "name": "ffxm_frameinterpolation_pass",
+      "source": "src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_pass.glsl",
+      "includes": ["include/gpu"],
+      "axes": [
+        {"define": "FFXM_FI_RGBA8_OUTPUT"}
+      ],
+      "fp32_fallback": true
+    }
+  ]
+}

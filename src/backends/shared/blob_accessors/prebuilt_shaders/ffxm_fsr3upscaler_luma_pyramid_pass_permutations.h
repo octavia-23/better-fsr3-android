@@ -1,3 +1,4 @@
+#include "ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81.h"
 #include "ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622.h"
 
 typedef union ffxm_fsr3upscaler_luma_pyramid_pass_PermutationKey {
@@ -8,6 +9,7 @@ typedef union ffxm_fsr3upscaler_luma_pyramid_pass_PermutationKey {
         uint32_t FFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS : 1;
         uint32_t FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH : 1;
         uint32_t FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING : 1;
+        uint32_t FFXM_FSR3_SPD_QUADS : 1;
     };
     uint32_t index;
 } ffxm_fsr3upscaler_luma_pyramid_pass_PermutationKey;
@@ -67,6 +69,70 @@ typedef struct ffxm_fsr3upscaler_luma_pyramid_pass_PermutationInfo {
 } ffxm_fsr3upscaler_luma_pyramid_pass_PermutationInfo;
 
 static const uint32_t g_ffxm_fsr3upscaler_luma_pyramid_pass_IndirectionTable[] = {
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
     0,
     0,
     0,
@@ -134,6 +200,7 @@ static const uint32_t g_ffxm_fsr3upscaler_luma_pyramid_pass_IndirectionTable[] =
 };
 
 static const ffxm_fsr3upscaler_luma_pyramid_pass_PermutationInfo g_ffxm_fsr3upscaler_luma_pyramid_pass_PermutationInfo[] = {
+    { g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_size, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_data, 2, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_CBVResourceNames, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_CBVResourceBindings, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_CBVResourceCounts, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_CBVResourceSets, 2, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_TextureSRVResourceNames, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_TextureSRVResourceBindings, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_TextureSRVResourceCounts, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_TextureSRVResourceSets, 4, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_TextureUAVResourceNames, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_TextureUAVResourceBindings, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_TextureUAVResourceCounts, g_ffxm_fsr3upscaler_luma_pyramid_pass_a9ff4685d208b1d27ab98ffbfcff4e81_TextureUAVResourceSets, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, },
     { g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_size, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_data, 2, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_CBVResourceNames, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_CBVResourceBindings, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_CBVResourceCounts, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_CBVResourceSets, 2, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_TextureSRVResourceNames, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_TextureSRVResourceBindings, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_TextureSRVResourceCounts, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_TextureSRVResourceSets, 4, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_TextureUAVResourceNames, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_TextureUAVResourceBindings, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_TextureUAVResourceCounts, g_ffxm_fsr3upscaler_luma_pyramid_pass_1401dc4626c7b4af721b6eab8b9e1622_TextureUAVResourceSets, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, },
 };
 

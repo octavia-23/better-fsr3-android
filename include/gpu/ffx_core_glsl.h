@@ -70,6 +70,20 @@
 /// @ingroup GLSLCore
 #define FFX_STATIC
 
+// Arm ASR namespaced aliases required by the renamed dual GPU headers.
+#define FFXM_STATIC
+#define FFXM_PARAMETER_IN        in
+#define FFXM_PARAMETER_OUT       out
+#define FFXM_PARAMETER_INOUT     inout
+#define FFXM_TRUE                true
+#define FFXM_FALSE               false
+#define FFXM_BROADCAST_FLOAT16(a)     FFX_BROADCAST_FLOAT16(a)
+#define FFXM_BROADCAST_FLOAT16X2(a)   FFX_BROADCAST_FLOAT16X2(a)
+#define FFXM_BROADCAST_FLOAT16X3(a)   FFX_BROADCAST_FLOAT16X3(a)
+#define FFXM_BROADCAST_FLOAT16X4(a)   FFX_BROADCAST_FLOAT16X4(a)
+#define FFXM_UINT32_TO_FLOAT16X2(x)   FFX_UINT32_TO_FLOAT16X2(x)
+#define rcp(x)                        ffxReciprocal(x)
+
 /// A define for abstracting loop unrolling between shading languages.
 ///
 /// @ingroup GLSLCore

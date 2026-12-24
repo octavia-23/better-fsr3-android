@@ -11,8 +11,9 @@ namespace arm
 
 static FfxmShaderBlob frameinterpolationGetInterpolatePassPermutationBlobByIndex(uint32_t permutationOptions)
 {
-    (void)permutationOptions;
-    const int32_t tableIndex = g_ffxm_frameinterpolation_pass_IndirectionTable[0];
+    ffxm_frameinterpolation_pass_PermutationKey key = {};
+    key.FFXM_FI_RGBA8_OUTPUT = (permutationOptions & FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT) != 0;
+    const int32_t tableIndex = g_ffxm_frameinterpolation_pass_IndirectionTable[key.index];
     return POPULATE_SHADER_BLOB_FFX(g_ffxm_frameinterpolation_pass_PermutationInfo, tableIndex);
 }
 

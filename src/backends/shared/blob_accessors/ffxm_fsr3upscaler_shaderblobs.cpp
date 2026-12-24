@@ -11,6 +11,9 @@
 #include <ffxm_fsr3upscaler_prepare_reactivity_pass_permutations.h>
 #include <ffxm_fsr3upscaler_luma_instability_pass_permutations.h>
 #include <ffxm_fsr3upscaler_accumulate_pass_permutations.h>
+#include <ffxm_fsr3upscaler_rcas_pass_permutations.h>
+#include <ffxm_fsr3upscaler_autogen_reactive_pass_permutations.h>
+#include <ffxm_fsr3upscaler_debug_view_pass_permutations.h>
 #include <string.h>
 
 namespace arm
@@ -44,6 +47,7 @@ static FfxmShaderBlob fsr3UpscalerGetLumaPyramidPassPermutationBlobByIndex(uint3
 {
     ffxm_fsr3upscaler_luma_pyramid_pass_PermutationKey key;
     POPULATE_PERMUTATION_KEY(permutationOptions, key);
+    key.FFXM_FSR3_SPD_QUADS = FFXM_CONTAINS_FLAG(permutationOptions, FSR3UPSCALER_SHADER_PERMUTATION_SPD_QUADS);
 
     const int32_t tableIndex = g_ffxm_fsr3upscaler_luma_pyramid_pass_IndirectionTable[key.index];
     return POPULATE_SHADER_BLOB_FFX(g_ffxm_fsr3upscaler_luma_pyramid_pass_PermutationInfo, tableIndex);
@@ -53,6 +57,7 @@ static FfxmShaderBlob fsr3UpscalerGetShadingChangePyramidPassPermutationBlobByIn
 {
     ffxm_fsr3upscaler_shading_change_pyramid_pass_PermutationKey key;
     POPULATE_PERMUTATION_KEY(permutationOptions, key);
+    key.FFXM_FSR3_SPD_QUADS = FFXM_CONTAINS_FLAG(permutationOptions, FSR3UPSCALER_SHADER_PERMUTATION_SPD_QUADS);
 
     const int32_t tableIndex = g_ffxm_fsr3upscaler_shading_change_pyramid_pass_IndirectionTable[key.index];
     return POPULATE_SHADER_BLOB_FFX(g_ffxm_fsr3upscaler_shading_change_pyramid_pass_PermutationInfo, tableIndex);
@@ -92,6 +97,33 @@ static FfxmShaderBlob fsr3UpscalerGetAccumulatePassPermutationBlobByIndex(uint32
 
     const int32_t tableIndex = g_ffxm_fsr3upscaler_accumulate_pass_IndirectionTable[key.index];
     return POPULATE_SHADER_BLOB_FFX(g_ffxm_fsr3upscaler_accumulate_pass_PermutationInfo, tableIndex);
+}
+
+static FfxmShaderBlob fsr3UpscalerGetRcasPassPermutationBlobByIndex(uint32_t permutationOptions)
+{
+    ffxm_fsr3upscaler_rcas_pass_PermutationKey key;
+    POPULATE_PERMUTATION_KEY(permutationOptions, key);
+
+    const int32_t tableIndex = g_ffxm_fsr3upscaler_rcas_pass_IndirectionTable[key.index];
+    return POPULATE_SHADER_BLOB_FFX(g_ffxm_fsr3upscaler_rcas_pass_PermutationInfo, tableIndex);
+}
+
+static FfxmShaderBlob fsr3UpscalerGetGenerateReactivePassPermutationBlobByIndex(uint32_t permutationOptions)
+{
+    ffxm_fsr3upscaler_autogen_reactive_pass_PermutationKey key;
+    POPULATE_PERMUTATION_KEY(permutationOptions, key);
+
+    const int32_t tableIndex = g_ffxm_fsr3upscaler_autogen_reactive_pass_IndirectionTable[key.index];
+    return POPULATE_SHADER_BLOB_FFX(g_ffxm_fsr3upscaler_autogen_reactive_pass_PermutationInfo, tableIndex);
+}
+
+static FfxmShaderBlob fsr3UpscalerGetDebugViewPassPermutationBlobByIndex(uint32_t permutationOptions)
+{
+    ffxm_fsr3upscaler_debug_view_pass_PermutationKey key;
+    POPULATE_PERMUTATION_KEY(permutationOptions, key);
+
+    const int32_t tableIndex = g_ffxm_fsr3upscaler_debug_view_pass_IndirectionTable[key.index];
+    return POPULATE_SHADER_BLOB_FFX(g_ffxm_fsr3upscaler_debug_view_pass_PermutationInfo, tableIndex);
 }
 
 FfxmErrorCode fsr3UpscalerGetPermutationBlobByIndex(
@@ -141,8 +173,27 @@ FfxmErrorCode fsr3UpscalerGetPermutationBlobByIndex(
         return FFXM_OK;
     }
     case FFXM_FSR3UPSCALER_PASS_ACCUMULATE:
+    case FFXM_FSR3UPSCALER_PASS_ACCUMULATE_SHARPEN:
     {
         FfxmShaderBlob blob = fsr3UpscalerGetAccumulatePassPermutationBlobByIndex(permutationOptions);
+        memcpy(outBlob, &blob, sizeof(FfxmShaderBlob));
+        return FFXM_OK;
+    }
+    case FFXM_FSR3UPSCALER_PASS_RCAS:
+    {
+        FfxmShaderBlob blob = fsr3UpscalerGetRcasPassPermutationBlobByIndex(permutationOptions);
+        memcpy(outBlob, &blob, sizeof(FfxmShaderBlob));
+        return FFXM_OK;
+    }
+    case FFXM_FSR3UPSCALER_PASS_GENERATE_REACTIVE:
+    {
+        FfxmShaderBlob blob = fsr3UpscalerGetGenerateReactivePassPermutationBlobByIndex(permutationOptions);
+        memcpy(outBlob, &blob, sizeof(FfxmShaderBlob));
+        return FFXM_OK;
+    }
+    case FFXM_FSR3UPSCALER_PASS_DEBUG_VIEW:
+    {
+        FfxmShaderBlob blob = fsr3UpscalerGetDebugViewPassPermutationBlobByIndex(permutationOptions);
         memcpy(outBlob, &blob, sizeof(FfxmShaderBlob));
         return FFXM_OK;
     }

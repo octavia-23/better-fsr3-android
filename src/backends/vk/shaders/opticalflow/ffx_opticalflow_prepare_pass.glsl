@@ -35,7 +35,10 @@ layout (local_size_x = FFX_OPTICALFLOW_THREAD_GROUP_WIDTH,
         local_size_y = FFX_OPTICALFLOW_THREAD_GROUP_HEIGHT,
         local_size_z = 1) in;
 
+// Keep each reduction's inputs immutable until every invocation has read them.
 shared vec2 s_Luma[8][8];
+shared vec2 s_Mip1[4][4];
+shared vec2 s_Mip2[2][2];
 
 float sampleBox4x4Luma(vec2 uv, vec2 quarterTexelOffset)
 {
@@ -69,7 +72,7 @@ void main()
     if ((lid.x & 1) == 0 && (lid.y & 1) == 0) {
         vec2 avg1 = 0.25 * (s_Luma[lid.y][lid.x] + s_Luma[lid.y][lid.x + 1] +
                             s_Luma[lid.y + 1][lid.x] + s_Luma[lid.y + 1][lid.x + 1]);
-        s_Luma[lid.y >> 1][lid.x >> 1] = avg1;
+        s_Mip1[lid.y >> 1][lid.x >> 1] = avg1;
         ivec2 mip1Size = max(ivec2(1), cbOpticalFlow.iResolution >> 1);
         ivec2 mip1Pos = pos >> 1;
         if (mip1Pos.x < mip1Size.x && mip1Pos.y < mip1Size.y) {
@@ -81,9 +84,9 @@ void main()
     // Mip 2 (1/16 res)
     if (lid.x < 2 && lid.y < 2) {
         ivec2 sx = ivec2(lid.x * 2, lid.y * 2);
-        vec2 avg2 = 0.25 * (s_Luma[sx.y][sx.x] + s_Luma[sx.y][sx.x + 1] +
-                            s_Luma[sx.y + 1][sx.x] + s_Luma[sx.y + 1][sx.x + 1]);
-        s_Luma[lid.y][lid.x] = avg2;
+        vec2 avg2 = 0.25 * (s_Mip1[sx.y][sx.x] + s_Mip1[sx.y][sx.x + 1] +
+                            s_Mip1[sx.y + 1][sx.x] + s_Mip1[sx.y + 1][sx.x + 1]);
+        s_Mip2[lid.y][lid.x] = avg2;
         ivec2 mip2Size = max(ivec2(1), cbOpticalFlow.iResolution >> 2);
         ivec2 mip2Pos = (ivec2(gl_WorkGroupID.xy) * 2) + lid;
         if (mip2Pos.x < mip2Size.x && mip2Pos.y < mip2Size.y) {
@@ -94,7 +97,7 @@ void main()
 
     // Mip 3 (1/32 res) + low-contention Scene Change Detection
     if (lid.x == 0 && lid.y == 0) {
-        vec2 avg3 = 0.25 * (s_Luma[0][0] + s_Luma[0][1] + s_Luma[1][0] + s_Luma[1][1]);
+        vec2 avg3 = 0.25 * (s_Mip2[0][0] + s_Mip2[0][1] + s_Mip2[1][0] + s_Mip2[1][1]);
         ivec2 mip3Size = max(ivec2(1), cbOpticalFlow.iResolution >> 3);
         ivec2 mip3Pos = ivec2(gl_WorkGroupID.xy);
         if (mip3Pos.x < mip3Size.x && mip3Pos.y < mip3Size.y) {

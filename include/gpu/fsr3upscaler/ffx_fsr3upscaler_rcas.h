@@ -50,7 +50,7 @@ void WriteUpscaledOutput(FFX_MIN16_U2 iPxHrPos, FfxFloat32x3 fUpscaledColor)
         b = FfxFloat16x2(b * e);
     }
 
-	#include "fsr1/ffx_fsr1.h"
+	#include "fsr1/ffxm_fsr1.h"
 	
 	void CurrFilterPaired(FFX_MIN16_U2 pos)
     {
@@ -78,7 +78,7 @@ void WriteUpscaledOutput(FFX_MIN16_U2 iPxHrPos, FfxFloat32x3 fUpscaledColor)
     }
     void FsrRcasInputF(inout FfxFloat32 r, inout FfxFloat32 g, inout FfxFloat32 b) {}
 
-    #include "fsr1/ffx_fsr1.h"
+    #include "fsr1/ffxm_fsr1.h"
 
     void CurrFilter(FFX_MIN16_U2 pos)
     {
