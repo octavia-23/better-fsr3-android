@@ -23,6 +23,7 @@
 #define FFXM_COMMON_TYPES_H
 
 #if defined(FFXM_CPU)
+#include <stdint.h>
 #define FFXM_PARAMETER_IN
 #define FFXM_PARAMETER_OUT
 #define FFXM_PARAMETER_INOUT

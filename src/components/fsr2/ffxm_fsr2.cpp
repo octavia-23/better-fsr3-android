@@ -23,6 +23,7 @@
 #include <cmath>        // for fabs, abs, sinf, sqrt, etc.
 #include <string.h>     // for memset
 #include <cfloat>       // for FLT_EPSILON
+#include <cwchar>       // for wcscmp, wcscpy
 #include "ffxm_fsr2.h"
 #define FFXM_CPU
 #include "ffxm_core.h"

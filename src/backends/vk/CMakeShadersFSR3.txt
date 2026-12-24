@@ -235,4 +235,100 @@ add_custom_command(
 
 add_shader_output("${FSR3_ACCUMULATE_PERMUTATION_HEADER}")
 
+set(FSR3_RCAS_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fsr3upscaler/ffx_fsr3upscaler_rcas_pass.glsl")
+set(FSR3_RCAS_PERMUTATION_HEADER "${FFXM_PASS_SHADER_OUTPUT_PATH}/ffxm_fsr3upscaler_rcas_pass_permutations.h")
+
+if(NOT EXISTS "${FSR3_RCAS_SHADER}")
+    message(FATAL_ERROR "FSR3 RCAS shader source missing: ${FSR3_RCAS_SHADER}")
+endif()
+
+file(RELATIVE_PATH FSR3_REL_SHADER_RCAS "${CMAKE_SOURCE_DIR}" "${FSR3_RCAS_SHADER}")
+
+add_custom_command(
+    OUTPUT ${FSR3_RCAS_PERMUTATION_HEADER}
+    COMMAND ${FFXM_SC_EXECUTABLE}
+        ${FSR3_BASE_ARGS}
+        -DFFX_HALF=1 -DFFXM_HALF=1
+        ${FSR3_GLSL_BASE_ARGS}
+        ${FSR3_PERMUTATION_ARGS}
+        "-I${FSR3_REL_GPU_PATH}"
+        "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
+        "-I${FSR3_REL_GPU_PATH}/fsr1"
+        "-I${FSR3_REL_GPU_PATH}/spd"
+        "-I${FSR3_REL_GPU_PATH}/fsr2"
+        -name=ffxm_fsr3upscaler_rcas_pass
+        -output=${FSR3_REL_OUTPUT}
+        ${FSR3_REL_SHADER_RCAS}
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    DEPENDS ${FSR3_RCAS_SHADER}
+    COMMENT "Compiling FSR3 RCAS shader permutations with FidelityFX-SC..."
+    VERBATIM
+)
+
+add_shader_output("${FSR3_RCAS_PERMUTATION_HEADER}")
+
+set(FSR3_AUTOGEN_REACTIVE_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fsr3upscaler/ffx_fsr3upscaler_autogen_reactive_pass.glsl")
+set(FSR3_AUTOGEN_REACTIVE_PERMUTATION_HEADER "${FFXM_PASS_SHADER_OUTPUT_PATH}/ffxm_fsr3upscaler_autogen_reactive_pass_permutations.h")
+
+if(NOT EXISTS "${FSR3_AUTOGEN_REACTIVE_SHADER}")
+    message(FATAL_ERROR "FSR3 Autogen Reactive shader source missing: ${FSR3_AUTOGEN_REACTIVE_SHADER}")
+endif()
+
+file(RELATIVE_PATH FSR3_REL_SHADER_AUTOGEN_REACTIVE "${CMAKE_SOURCE_DIR}" "${FSR3_AUTOGEN_REACTIVE_SHADER}")
+
+add_custom_command(
+    OUTPUT ${FSR3_AUTOGEN_REACTIVE_PERMUTATION_HEADER}
+    COMMAND ${FFXM_SC_EXECUTABLE}
+        ${FSR3_BASE_ARGS}
+        -DFFX_HALF=1 -DFFXM_HALF=1
+        ${FSR3_GLSL_BASE_ARGS}
+        ${FSR3_PERMUTATION_ARGS}
+        "-I${FSR3_REL_GPU_PATH}"
+        "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
+        "-I${FSR3_REL_GPU_PATH}/fsr1"
+        "-I${FSR3_REL_GPU_PATH}/spd"
+        "-I${FSR3_REL_GPU_PATH}/fsr2"
+        -name=ffxm_fsr3upscaler_autogen_reactive_pass
+        -output=${FSR3_REL_OUTPUT}
+        ${FSR3_REL_SHADER_AUTOGEN_REACTIVE}
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    DEPENDS ${FSR3_AUTOGEN_REACTIVE_SHADER}
+    COMMENT "Compiling FSR3 Autogen Reactive shader permutations with FidelityFX-SC..."
+    VERBATIM
+)
+
+add_shader_output("${FSR3_AUTOGEN_REACTIVE_PERMUTATION_HEADER}")
+
+set(FSR3_DEBUG_VIEW_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fsr3upscaler/ffx_fsr3upscaler_debug_view_pass.glsl")
+set(FSR3_DEBUG_VIEW_PERMUTATION_HEADER "${FFXM_PASS_SHADER_OUTPUT_PATH}/ffxm_fsr3upscaler_debug_view_pass_permutations.h")
+
+if(NOT EXISTS "${FSR3_DEBUG_VIEW_SHADER}")
+    message(FATAL_ERROR "FSR3 Debug View shader source missing: ${FSR3_DEBUG_VIEW_SHADER}")
+endif()
+
+file(RELATIVE_PATH FSR3_REL_SHADER_DEBUG_VIEW "${CMAKE_SOURCE_DIR}" "${FSR3_DEBUG_VIEW_SHADER}")
+
+add_custom_command(
+    OUTPUT ${FSR3_DEBUG_VIEW_PERMUTATION_HEADER}
+    COMMAND ${FFXM_SC_EXECUTABLE}
+        ${FSR3_BASE_ARGS}
+        -DFFX_HALF=1 -DFFXM_HALF=1
+        ${FSR3_GLSL_BASE_ARGS}
+        ${FSR3_PERMUTATION_ARGS}
+        "-I${FSR3_REL_GPU_PATH}"
+        "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
+        "-I${FSR3_REL_GPU_PATH}/fsr1"
+        "-I${FSR3_REL_GPU_PATH}/spd"
+        "-I${FSR3_REL_GPU_PATH}/fsr2"
+        -name=ffxm_fsr3upscaler_debug_view_pass
+        -output=${FSR3_REL_OUTPUT}
+        ${FSR3_REL_SHADER_DEBUG_VIEW}
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    DEPENDS ${FSR3_DEBUG_VIEW_SHADER}
+    COMMENT "Compiling FSR3 Debug View shader permutations with FidelityFX-SC..."
+    VERBATIM
+)
+
+add_shader_output("${FSR3_DEBUG_VIEW_PERMUTATION_HEADER}")
+
 
