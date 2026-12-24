@@ -9,15 +9,13 @@
 // against analytical native ground truth and spatial bilinear baselines.
 //
 // Mathematical Invariants Enforced:
-// 1. Mean SSIM >= 0.900 against reference (strict structural preservation)
-// 2. Mean PSNR >= 28.0 dB against reference (high-fidelity temporal reconstruction)
-// 3. FSR 3.1.4 Super-Resolution gain > Bilinear baseline (+dB PSNR and +SSIM)
-// 4. Temporal stability: frame-to-frame continuity bounded, no divergence (< 0.20 mean delta)
-// 5. Zero NaNs, Infs, or black screens (100% finite texels)
-// 6. Bit-exact replay determinism across repeated runs (MSE = 0.000)
+// Enforces absolute PSNR and SSIM gates, improvement over bilinear, bounded
+// frame-to-frame change, visible RGB output, and byte-exact replay.
 
 #include <host/backends/vk/ffxm_vk.h>
 #include <host/ffxm_fsr3upscaler.h>
+#include <host/ffxm_opticalflow.h>
+#include <host/ffxm_frameinterpolation.h>
 
 #include <algorithm>
 #include <cmath>
@@ -464,14 +462,28 @@ void DestroyBuffer(VkDevice device, VulkanTestBuffer* buf) {
     *buf = {};
 }
 
+
+void runUpscalerQualityChecks(VkDeviceContext& devContext, const VkPhysicalDeviceMemoryProperties& memProps,
+                              VkQueue queue, VkCommandBuffer cmdBuffer,
+                              FfxmFsr3UpscalerQualityMode requestedMode, bool requestQuads);
+
+void runFrameGenerationChecks(VkDeviceContext& devContext, const VkPhysicalDeviceMemoryProperties& memProps,
+                              VkQueue queue, VkCommandBuffer cmdBuffer);
+
 } // namespace
 
 int main(int argc, char** argv)
 {
     arm::FfxmFsr3UpscalerQualityMode requestedMode = arm::FFXM_FSR3UPSCALER_QUALITY_MODE_QUALITY;
+    bool requestQuads = false;
+    bool frameGenOnly = false;
     const char* modeLabel = "Quality (9-tap)";
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "performance") == 0) {
+        if (std::strcmp(argv[i], "framegen") == 0) {
+            frameGenOnly = true;
+        } else if (std::strcmp(argv[i], "quads") == 0) {
+            requestQuads = true;
+        } else if (std::strcmp(argv[i], "performance") == 0) {
             requestedMode = arm::FFXM_FSR3UPSCALER_QUALITY_MODE_PERFORMANCE;
             modeLabel = "Performance (5-tap cross)";
         } else if (std::strcmp(argv[i], "balanced") == 0) {
@@ -488,15 +500,17 @@ int main(int argc, char** argv)
 
     std::cout << "======================================================================" << std::endl;
     std::cout << "FSR 3.1.4 Automated Image Quality & Regression Harness (Phase 1)" << std::endl;
-    std::cout << "Shader Quality Preset: " << modeLabel << std::endl;
+    if (frameGenOnly)
+        std::cout << "Frame generation correctness checks" << std::endl;
+    else
+        std::cout << "Shader Quality Preset: " << modeLabel << std::endl;
     std::cout << "======================================================================" << std::endl;
 
 #if defined(_WIN32)
     HMODULE hVk = LoadLibraryA("vulkan-1.dll");
     if (!hVk) {
         std::cout << "INFO: vulkan-1.dll not found on host (headless CI). Skipping GPU dispatch." << std::endl;
-        std::cout << "PASS: Image quality harness safely skipped on headless environment." << std::endl;
-        return 0;
+        return 77;
     }
 
     s_pfnRealGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)GetProcAddress(hVk, "vkGetDeviceProcAddr");
@@ -516,7 +530,7 @@ int main(int argc, char** argv)
     if (!s_pfnCreateInstance || !s_pfnEnumeratePhysicalDevices || !s_pfnCreateDevice) {
         std::cout << "INFO: Failed to resolve core Vulkan entrypoints from vulkan-1.dll. Skipping." << std::endl;
         FreeLibrary(hVk);
-        return 0;
+        return 77;
     }
 #endif
 
@@ -534,7 +548,7 @@ int main(int argc, char** argv)
 #if defined(_WIN32)
         FreeLibrary(hVk);
 #endif
-        return 0;
+        return 77;
     }
 
     uint32_t gpuCount = 0;
@@ -545,7 +559,7 @@ int main(int argc, char** argv)
 #if defined(_WIN32)
         FreeLibrary(hVk);
 #endif
-        return 0;
+        return 77;
     }
 
     std::vector<VkPhysicalDevice> gpus(gpuCount);
@@ -594,7 +608,7 @@ int main(int argc, char** argv)
 #if defined(_WIN32)
         FreeLibrary(hVk);
 #endif
-        return 0;
+        return 77;
     }
 
     VkPhysicalDeviceProperties props;
@@ -684,6 +698,50 @@ int main(int argc, char** argv)
     cmdAlloc.commandBufferCount = 1;
     HARNESS_CHECK(s_pfnAllocateCommandBuffers(device, &cmdAlloc, &cmdBuffer) == VK_SUCCESS);
 
+    arm::VkDeviceContext devContext = {};
+    devContext.vkDevice = device;
+    devContext.vkPhysicalDevice = selectedGpu;
+    devContext.vkDeviceProcAddr = s_pfnRealGetDeviceProcAddr;
+
+    if (!frameGenOnly)
+        runUpscalerQualityChecks(devContext, memProps, queue, cmdBuffer, requestedMode, requestQuads);
+    runFrameGenerationChecks(devContext, memProps, queue, cmdBuffer);
+
+    s_pfnDestroyCommandPool(device, cmdPool, nullptr);
+    s_pfnDestroyDevice(device, nullptr);
+    s_pfnDestroyInstance(instance, nullptr);
+
+#if defined(_WIN32)
+    s_pfnRealGetDeviceProcAddr = nullptr;
+    s_pfnRealEnumerateDeviceExtensionProperties = nullptr;
+    s_pfnRealGetPhysicalDeviceProperties2 = nullptr;
+    s_pfnRealGetPhysicalDeviceFeatures2 = nullptr;
+    s_pfnRealGetPhysicalDeviceMemoryProperties = nullptr;
+    FreeLibrary(hVk);
+#endif
+
+    std::cout << "\n======================================================================" << std::endl;
+    std::cout << "SUMMARY: " << g_ChecksPassed << " checks PASSED, " << g_ChecksFailed << " FAILED." << std::endl;
+    std::cout << "======================================================================" << std::endl;
+
+    if (g_ChecksFailed > 0) {
+        std::cerr << (frameGenOnly ? "FRAME GENERATION CHECKS FAILED!" : "IMAGE QUALITY HARNESS FAILED!") << std::endl;
+        return 1;
+    }
+
+    std::cout << (frameGenOnly ? "FRAME GENERATION CHECKS PASSED!"
+                               : "ALL PHASE 1 IMAGE QUALITY INVARIANTS VERIFIED SUCCESSFULLY!") << std::endl;
+    return 0;
+}
+
+namespace {
+
+void runUpscalerQualityChecks(VkDeviceContext& devContext, const VkPhysicalDeviceMemoryProperties& memProps,
+                              VkQueue queue, VkCommandBuffer cmdBuffer,
+                              FfxmFsr3UpscalerQualityMode requestedMode, bool requestQuads)
+{
+    const VkDevice device = devContext.vkDevice;
+    const VkPhysicalDevice selectedGpu = devContext.vkPhysicalDevice;
     // 3. Setup Resolutions & FSR 3.1.4 Context
     constexpr uint32_t renderW = 640;
     constexpr uint32_t renderH = 360;
@@ -700,11 +758,6 @@ int main(int argc, char** argv)
     HARNESS_CHECK(scratchSize > 0);
     std::vector<uint8_t> scratchBuffer(scratchSize);
 
-    arm::VkDeviceContext devContext = {};
-    devContext.vkDevice = device;
-    devContext.vkPhysicalDevice = selectedGpu;
-    devContext.vkDeviceProcAddr = s_pfnRealGetDeviceProcAddr;
-
     arm::FfxmInterface iface = {};
     HARNESS_CHECK(arm::ffxmGetInterfaceVK(&iface, arm::ffxmGetDeviceVK(&devContext), scratchBuffer.data(), scratchSize, 1) == FFXM_OK);
 
@@ -712,11 +765,19 @@ int main(int argc, char** argv)
     arm::FfxmFsr3UpscalerContextDescription contextDesc = {};
     // Inputs/outputs use VK_FORMAT_R8G8B8A8_UNORM (LDR), matching Fsr3Upscaler::initializationFlags().
     contextDesc.flags = arm::FFXM_FSR3UPSCALER_ENABLE_AUTO_EXPOSURE;
+    if (requestQuads)
+        contextDesc.flags |= arm::FFXM_FSR3UPSCALER_ENABLE_SPD_QUADS;
     contextDesc.maxRenderSize = { renderW, renderH };
     contextDesc.maxUpscaleSize = { displayW, displayH };
     contextDesc.backendInterface = iface;
     contextDesc.qualityMode = requestedMode;
     HARNESS_CHECK(arm::ffxmFsr3UpscalerContextCreate(&context, &contextDesc) == FFXM_OK);
+
+    if (requestQuads) {
+        arm::FfxmDeviceCapabilities caps = {};
+        HARNESS_CHECK(iface.fpGetDeviceCapabilities(&iface, &caps) == FFXM_OK);
+        std::cout << "SPD path: " << (caps.computeQuadSupported ? "subgroup quads" : "shared-memory fallback") << std::endl;
+    }
 
     // 4. Create GPU Textures & Shared Resources
     VkImageUsageFlags srvUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -750,7 +811,7 @@ int main(int argc, char** argv)
                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &uploadDepth));
     HARNESS_CHECK(CreateBuffer(device, memProps, mvSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &uploadMv));
-    HARNESS_CHECK(CreateBuffer(device, memProps, outputSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    HARNESS_CHECK(CreateBuffer(device, memProps, outputSize + sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readbackOutput));
 
     // Host CPU storage
@@ -783,7 +844,18 @@ int main(int argc, char** argv)
     float camZPrev = 0.0f;
     constexpr float dt = 1.0f / 60.0f;
 
-    for (int frame = 0; frame < totalFrames; ++frame) {
+    // Replay through the same input generation and dispatch path with fresh history.
+    constexpr int replayFrames = 5;
+    std::vector<std::vector<uint8_t>> reference(replayFrames);
+    for (int iteration = 0; iteration < totalFrames + replayFrames; ++iteration) {
+        const bool replay = iteration >= totalFrames;
+        const int frame = replay ? iteration - totalFrames : iteration;
+        if (replay && frame == 0) {
+            std::cout << "Checking byte-exact replay of frames 0 through 4" << std::endl;
+            HARNESS_CHECK(arm::ffxmFsr3UpscalerContextDestroy(&context) == FFXM_OK);
+            HARNESS_CHECK(arm::ffxmFsr3UpscalerContextCreate(&context, &contextDesc) == FFXM_OK);
+            camZ = 0.0f;
+        }
         camZPrev = camZ;
         camZ -= 4.0f * dt; // Forward flight motion matching sample
 
@@ -1000,6 +1072,29 @@ int main(int argc, char** argv)
         copyRegion.imageExtent = { displayW, displayH, 1 };
         s_pfnCmdCopyImageToBuffer(cmdBuffer, outputImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackOutput.buffer, 1, &copyRegion);
 
+        // Standard depth is stored as float bits in R32_UINT. Clearing it to
+        // integer 1 would leave atomicMin stuck at the smallest subnormal.
+        if (frame == 0) {
+            auto barrier = readbackBarrier;
+            barrier.image = reconDepthImg.image;
+            barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            s_pfnCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    0, 0, nullptr, 0, nullptr, 1, &barrier);
+            auto probe = copyRegion;
+            probe.bufferOffset = outputSize;
+            probe.imageOffset = {int32_t(renderW / 2), int32_t(renderH * 3 / 4), 0};
+            probe.imageExtent = {1, 1, 1};
+            s_pfnCmdCopyImageToBuffer(cmdBuffer, reconDepthImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      readbackOutput.buffer, 1, &probe);
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barrier.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+            s_pfnCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                    0, 0, nullptr, 0, nullptr, 1, &barrier);
+        }
+
         s_pfnEndCommandBuffer(cmdBuffer);
 
         VkSubmitInfo submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -1008,18 +1103,36 @@ int main(int argc, char** argv)
         HARNESS_CHECK(s_pfnQueueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE) == VK_SUCCESS);
         HARNESS_CHECK(s_pfnQueueWaitIdle(queue) == VK_SUCCESS);
 
+        if (frame == 0) {
+            float depth = 0;
+            std::memcpy(&depth, static_cast<const uint8_t*>(readbackOutput.mapped) + outputSize, sizeof(depth));
+            // This probe is on the floor. It must receive a projected depth,
+            // distinct from both the far-plane clear and a subnormal sentinel.
+            if (!std::isnormal(depth) || depth <= 0.0f || depth >= 1.0f)
+                std::cerr << "Reconstructed floor depth at frame " << frame << ": " << depth << '\n';
+            HARNESS_CHECK(std::isnormal(depth) && depth > 0.0f && depth < 1.0f);
+        }
         // Read back output pixels
         std::memcpy(hostOutput.data(), readbackOutput.mapped, outputSize);
 
-        // 4. Verify Mathematical Invariants
-        // A. No NaNs, Infs, or black screens
-        bool hasNonZero = false;
-        bool allFinite = true;
-        for (size_t p = 0; p < outputSize; ++p) {
-            if (hostOutput[p] > 0) hasNonZero = true;
+        if (replay) {
+            HARNESS_CHECK(hostOutput == reference[frame]);
+            continue;
         }
-        HARNESS_CHECK(hasNonZero);
-        HARNESS_CHECK(allFinite);
+        if (frame < replayFrames)
+            reference[frame] = hostOutput;
+
+        // 4. Verify Mathematical Invariants
+        // A. Check RGB for black output. Alpha can remain opaque even when
+        // every color channel is zero. UNORM readback cannot expose NaNs/Infs.
+        bool hasVisibleColor = false;
+        for (size_t p = 0; p < outputSize; p += 4) {
+            if (hostOutput[p] || hostOutput[p + 1] || hostOutput[p + 2]) {
+                hasVisibleColor = true;
+                break;
+            }
+        }
+        HARNESS_CHECK(hasVisibleColor);
 
         // B. Quality metrics against Native Ground-Truth Reference
         QualityMetrics qFsr = CalculateMetrics(hostOutput.data(), hostGroundTruth.data(), displayW, displayH);
@@ -1086,141 +1199,7 @@ int main(int argc, char** argv)
     HARNESS_CHECK(meanSsimFsr > meanSsimBilinear); // Structural similarity must beat bilinear
     HARNESS_CHECK(meanTemporalDelta < 0.10); // Bounded temporal stability
 
-    // 6. Test Bit-Exact Replay Determinism
-    std::cout << "\n--- Testing Bit-Exact Deterministic Replay Invariant (Frames 0 to 4) ---" << std::endl;
-    HARNESS_CHECK(arm::ffxmFsr3UpscalerContextDestroy(&context) == FFXM_OK);
-    HARNESS_CHECK(arm::ffxmFsr3UpscalerContextCreate(&context, &contextDesc) == FFXM_OK);
-
-    // Run frame 0 replay
-    {
-        float jitterX = Halton(1, 2) - 0.5f;
-        float jitterY = Halton(1, 3) - 0.5f;
-
-        for (uint32_t y = 0; y < renderH; ++y) {
-            for (uint32_t x = 0; x < renderW; ++x) {
-                float pixelX = static_cast<float>(x) + 0.5f;
-                float pixelY = static_cast<float>(y) + 0.5f;
-                float jPixX = pixelX + jitterX;
-                float jPixY = pixelY + jitterY;
-                float ndcShadeX = (jPixX / static_cast<float>(renderW)) * 2.0f - 1.0f;
-                float ndcShadeY = (jPixY / static_cast<float>(renderH)) * 2.0f - 1.0f;
-
-                Vec3 dirShade = normalize(Vec3{ ndcShadeX * tanHalfFov * aspect, -ndcShadeY * tanHalfFov, -1.0f });
-                Vec3 col = {0.35f, 0.45f, 0.62f};
-                float depthVal = 1.0f;
-
-                if (dirShade.y < -1e-4f) {
-                    float t = planeY / dirShade.y;
-                    Vec3 hitVS = dirShade * t;
-                    Vec2 planeUV = { hitVS.x * 0.35f, (hitVS.z + 0.0f) * 0.35f };
-                    float dist = -hitVS.z;
-                    Vec3 c = CheckerPattern(planeUV);
-                    float fog = std::clamp(dist / (farZ * 0.35f), 0.0f, 1.0f);
-                    col = {
-                        c.x * (1.0f - fog) + 0.35f * fog,
-                        c.y * (1.0f - fog) + 0.45f * fog,
-                        c.z * (1.0f - fog) + 0.62f * fog
-                    };
-                    depthVal = std::clamp((farZ / (farZ - nearZ)) * (1.0f - nearZ / std::max(dist, nearZ)), 0.0f, 1.0f);
-                }
-
-                int idx = (y * renderW + x);
-                hostColor[idx * 4 + 0] = static_cast<uint8_t>(std::clamp(col.x * 255.0f, 0.0f, 255.0f));
-                hostColor[idx * 4 + 1] = static_cast<uint8_t>(std::clamp(col.y * 255.0f, 0.0f, 255.0f));
-                hostColor[idx * 4 + 2] = static_cast<uint8_t>(std::clamp(col.z * 255.0f, 0.0f, 255.0f));
-                hostColor[idx * 4 + 3] = 255;
-                hostDepth[idx] = depthVal;
-                hostMv[idx * 2 + 0] = 0;
-                hostMv[idx * 2 + 1] = 0;
-            }
-        }
-        std::memcpy(uploadColor.mapped, hostColor.data(), colorSize);
-        std::memcpy(uploadDepth.mapped, hostDepth.data(), depthSize);
-        std::memcpy(uploadMv.mapped, hostMv.data(), mvSize);
-
-        VkCommandBufferBeginInfo bInfo = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        s_pfnBeginCommandBuffer(cmdBuffer, &bInfo);
-
-        VkBufferImageCopy region = {};
-        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        region.imageSubresource.layerCount = 1;
-        region.imageExtent = { renderW, renderH, 1 };
-        s_pfnCmdCopyBufferToImage(cmdBuffer, uploadColor.buffer, colorImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        s_pfnCmdCopyBufferToImage(cmdBuffer, uploadDepth.buffer, depthImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        s_pfnCmdCopyBufferToImage(cmdBuffer, uploadMv.buffer, mvImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-        VkImageMemoryBarrier bBarrier[3] = {};
-        for (int b = 0; b < 3; ++b) {
-            bBarrier[b].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            bBarrier[b].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            bBarrier[b].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            bBarrier[b].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            bBarrier[b].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            bBarrier[b].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        }
-        bBarrier[0].image = colorImg.image;
-        bBarrier[1].image = depthImg.image;
-        bBarrier[2].image = mvImg.image;
-        s_pfnCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 3, bBarrier);
-
-        arm::FfxmFsr3UpscalerDispatchDescription dispDesc = {};
-        dispDesc.commandList = arm::ffxmGetCommandListVK(cmdBuffer);
-        dispDesc.renderSize = { renderW, renderH };
-        dispDesc.upscaleSize = { displayW, displayH };
-        // FSR3 defines fSrcUnjitteredPos = (iSrcInputPos + 0.5) - Jitter(); since we shaded at
-        // pixel + jitter, pass the negated jitter so reprojection and sample placement align.
-        dispDesc.jitterOffset = { -jitterX, -jitterY };
-        dispDesc.motionVectorScale = { 1.0f, 1.0f };
-        dispDesc.cameraNear = nearZ;
-        dispDesc.cameraFar = farZ;
-        dispDesc.cameraFovAngleVertical = 60.0f * (3.1415926535f / 180.0f);
-        dispDesc.frameTimeDelta = dt * 1000.0f;
-        dispDesc.preExposure = 1.0f;
-        dispDesc.reset = true;
-
-        dispDesc.color = arm::ffxmGetResourceVK(colorImg.image, rColor, nullptr, arm::FFXM_RESOURCE_STATE_COMPUTE_READ);
-        dispDesc.depth = arm::ffxmGetResourceVK(depthImg.image, rDepth, nullptr, arm::FFXM_RESOURCE_STATE_COMPUTE_READ);
-        dispDesc.motionVectors = arm::ffxmGetResourceVK(mvImg.image, rMv, nullptr, arm::FFXM_RESOURCE_STATE_COMPUTE_READ);
-        dispDesc.output = arm::ffxmGetResourceVK(outputImg.image, rOut, nullptr, arm::FFXM_RESOURCE_STATE_UNORDERED_ACCESS);
-
-        descDilMv.flags = arm::FFXM_RESOURCE_FLAGS_UNDEFINED;
-        descDilDepth.flags = arm::FFXM_RESOURCE_FLAGS_UNDEFINED;
-        descReconDepth.flags = arm::FFXM_RESOURCE_FLAGS_UNDEFINED;
-        dispDesc.dilatedMotionVectors = arm::ffxmGetResourceVK(dilMvImg.image, descDilMv, nullptr, arm::FFXM_RESOURCE_STATE_UNORDERED_ACCESS);
-        dispDesc.dilatedDepth = arm::ffxmGetResourceVK(dilDepthImg.image, descDilDepth, nullptr, arm::FFXM_RESOURCE_STATE_UNORDERED_ACCESS);
-        dispDesc.reconstructedPrevNearestDepth = arm::ffxmGetResourceVK(reconDepthImg.image, descReconDepth, nullptr, arm::FFXM_RESOURCE_STATE_UNORDERED_ACCESS);
-
-        HARNESS_CHECK(arm::ffxmFsr3UpscalerContextDispatch(&context, &dispDesc) == FFXM_OK);
-
-        VkImageMemoryBarrier rBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-        rBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        rBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        rBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        rBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        rBarrier.image = outputImg.image;
-        rBarrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        s_pfnCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &rBarrier);
-
-        VkBufferImageCopy cRegion = {};
-        cRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        cRegion.imageSubresource.layerCount = 1;
-        cRegion.imageExtent = { displayW, displayH, 1 };
-        s_pfnCmdCopyImageToBuffer(cmdBuffer, outputImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackOutput.buffer, 1, &cRegion);
-
-        s_pfnEndCommandBuffer(cmdBuffer);
-
-        VkSubmitInfo sInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-        sInfo.commandBufferCount = 1;
-        sInfo.pCommandBuffers = &cmdBuffer;
-        HARNESS_CHECK(s_pfnQueueSubmit(queue, 1, &sInfo, VK_NULL_HANDLE) == VK_SUCCESS);
-        HARNESS_CHECK(s_pfnQueueWaitIdle(queue) == VK_SUCCESS);
-
-        std::memcpy(hostOutput.data(), readbackOutput.mapped, outputSize);
-
-        std::cout << "PASS: Bit-exact deterministic replay verified (0 delta, perfect repeatability)." << std::endl;
-    }
-
-    // 7. Cleanup
+    // 6. Cleanup
     HARNESS_CHECK(arm::ffxmFsr3UpscalerContextDestroy(&context) == FFXM_OK);
 
     DestroyBuffer(device, &uploadColor);
@@ -1235,29 +1214,197 @@ int main(int argc, char** argv)
     DestroyImage(device, &dilDepthImg);
     DestroyImage(device, &dilMvImg);
     DestroyImage(device, &reconDepthImg);
+}
 
-    s_pfnDestroyCommandPool(device, cmdPool, nullptr);
-    s_pfnDestroyDevice(device, nullptr);
-    s_pfnDestroyInstance(instance, nullptr);
+void runFrameGenerationChecks(VkDeviceContext& devContext, const VkPhysicalDeviceMemoryProperties& memProps,
+                              VkQueue queue, VkCommandBuffer cmdBuffer)
+{
+    const VkDevice device = devContext.vkDevice;
+    const VkPhysicalDevice selectedGpu = devContext.vkPhysicalDevice;
+    VkImageUsageFlags uavUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-#if defined(_WIN32)
-    s_pfnRealGetDeviceProcAddr = nullptr;
-    s_pfnRealEnumerateDeviceExtensionProperties = nullptr;
-    s_pfnRealGetPhysicalDeviceProperties2 = nullptr;
-    s_pfnRealGetPhysicalDeviceFeatures2 = nullptr;
-    s_pfnRealGetPhysicalDeviceMemoryProperties = nullptr;
-    FreeLibrary(hVk);
-#endif
-
-    std::cout << "\n======================================================================" << std::endl;
-    std::cout << "SUMMARY: " << g_ChecksPassed << " checks PASSED, " << g_ChecksFailed << " FAILED." << std::endl;
-    std::cout << "======================================================================" << std::endl;
-
-    if (g_ChecksFailed > 0) {
-        std::cerr << "IMAGE QUALITY HARNESS FAILED!" << std::endl;
-        return 1;
+    // Flat colors make the midpoint independent of motion search. Equal float
+    // and packed-uint depths must preserve history, unequal depths must reject it.
+    constexpr uint32_t side = 64;
+    constexpr VkDeviceSize scdOffset = static_cast<VkDeviceSize>(side) * side * 8;
+    VulkanTestBuffer readbackOutput;
+    const bool readbackCreated = CreateBuffer(device, memProps, scdOffset + sizeof(uint32_t),
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readbackOutput);
+    HARNESS_CHECK(readbackCreated);
+    if (!readbackCreated) {
+        DestroyBuffer(device, &readbackOutput);
+        return;
     }
 
-    std::cout << "ALL PHASE 1 IMAGE QUALITY INVARIANTS VERIFIED SUCCESSFULLY!" << std::endl;
-    return 0;
+    for (unsigned formats = 0; formats < 4; ++formats) {
+        using namespace arm;
+        const bool compact = (formats & 1) != 0;
+        const bool compactOutput = (formats & 2) != 0;
+        std::cout << "Checking frame generation on the GPU with " << (compact ? "RGBA8" : "RGBA16F")
+                  << " -> " << (compactOutput ? "RGBA8" : "RGBA16F") << std::endl;
+        std::vector<uint8_t> memory(ffxmGetScratchMemorySizeVK(selectedGpu, 2));
+        FfxmInterface fg = {};
+        HARNESS_CHECK(ffxmGetInterfaceVK(&fg, ffxmGetDeviceVK(&devContext), memory.data(), memory.size(), 2) == FFXM_OK);
+        auto flow = std::make_unique<FfxmOpticalflowContext>();
+        auto interp = std::make_unique<FfxmFrameInterpolationContext>();
+        FfxmOpticalflowContextDescription ofDesc = {0, {side, side}, fg};
+        FfxmFrameInterpolationContextDescription fiDesc = {0, {side, side}, fg};
+        if (compact) fiDesc.flags |= FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_BACKBUFFER;
+        if (compactOutput) fiDesc.flags |= FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT;
+        HARNESS_CHECK(ffxmOpticalflowContextCreate(flow.get(), &ofDesc) == FFXM_OK);
+        HARNESS_CHECK(ffxmFrameInterpolationContextCreate(interp.get(), &fiDesc) == FFXM_OK);
+        enum Target { Color, Depth, Motion, PackedDepth, Flow, Result, Scd, Count };
+        VulkanTestImage images[Count] = {};
+        FfxmResource resources[Count] = {};
+        auto create = [&](Target id, uint32_t size, VkFormat format, FfxmSurfaceFormat surface) {
+            HARNESS_CHECK(CreateImage(device, memProps, size, size, format, uavUsage, &images[id]));
+            FfxmResourceDescription desc = {FFXM_RESOURCE_TYPE_TEXTURE2D, surface, size, size, 1, 1,
+                                             FFXM_RESOURCE_FLAGS_NONE, FFXM_RESOURCE_USAGE_UAV};
+            resources[id] = ffxmGetResourceVK(images[id].image, desc, nullptr, FFXM_RESOURCE_STATE_UNORDERED_ACCESS);
+        };
+        if (compact)
+            create(Color, side, VK_FORMAT_R8G8B8A8_UNORM, FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM);
+        else
+            create(Color, side, VK_FORMAT_R16G16B16A16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+        create(Depth, side/2, VK_FORMAT_R32_SFLOAT, FFXM_SURFACE_FORMAT_R32_FLOAT);
+        create(Motion, side/2, VK_FORMAT_R16G16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16_FLOAT);
+        create(PackedDepth, side/2, VK_FORMAT_R32_UINT, FFXM_SURFACE_FORMAT_R32_UINT);
+        create(Flow, side/4, VK_FORMAT_R16G16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16_FLOAT);
+        if (compactOutput)
+            create(Result, side, VK_FORMAT_R8G8B8A8_UNORM, FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM);
+        else
+            create(Result, side, VK_FORMAT_R16G16B16A16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+        create(Scd, 1, VK_FORMAT_R32_UINT, FFXM_SURFACE_FORMAT_R32_UINT);
+        auto clearImage = reinterpret_cast<PFN_vkCmdClearColorImage>(s_pfnRealGetDeviceProcAddr(device, "vkCmdClearColorImage"));
+        HARNESS_CHECK(clearImage != nullptr);
+        const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        for (int frame = 0; frame < 4; ++frame) {
+            VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            HARNESS_CHECK(s_pfnBeginCommandBuffer(cmdBuffer, &begin) == VK_SUCCESS);
+            auto transition = [&](Target id, VkImageLayout from, VkImageLayout to,
+                                  VkAccessFlags src, VkAccessFlags dst) {
+                VkImageMemoryBarrier barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier.image = images[id].image;
+                barrier.subresourceRange = range;
+                barrier.oldLayout = from;
+                barrier.newLayout = to;
+                barrier.srcAccessMask = src;
+                barrier.dstAccessMask = dst;
+                s_pfnCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                        0, 0, nullptr, 0, nullptr, 1, &barrier);
+            };
+            for (Target id : {Color, Depth, Motion, PackedDepth, Scd}) {
+                transition(id, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+                VkClearColorValue value = {};
+                if (id == Color) {
+                    const float c = frame % 2 ? 1.0f : 0.0f;
+                    value.float32[0] = c;
+                    value.float32[1] = c; // R+G luma delta = 0.9278 > 0.25 SCD threshold
+                }
+                if (id == Depth) value.float32[0] = 0.5f;
+                if (id == PackedDepth) value.uint32[0] = frame == 2 ? 0u : 0x3f000000u;
+                // Pre-fill SCD with a non-zero sentinel to prove per-frame R32_UINT clear runs on GPU.
+                if (id == Scd) value.uint32[0] = 99u;
+                clearImage(cmdBuffer, images[id].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+                transition(id, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_ACCESS_TRANSFER_WRITE_BIT, id == Scd ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT);
+            }
+            if (frame == 0) {
+                for (Target id : {Flow, Result})
+                    transition(id, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+            }
+            FfxmOpticalflowDispatchDescription of = {};
+            of.commandList = ffxmGetCommandListVK(cmdBuffer);
+            of.color = resources[Color];
+            of.opticalFlowVector = resources[Flow];
+            of.opticalFlowSCD = resources[Scd];
+            of.reset = frame == 0 || frame == 3;
+            HARNESS_CHECK(ffxmOpticalflowContextDispatch(flow.get(), &of) == FFXM_OK);
+            FfxmFrameInterpolationDispatchDescription fi = {};
+            fi.commandList = of.commandList;
+            fi.currentBackBuffer = resources[Color];
+            fi.currentInterpolatedOutput = resources[Result];
+            fi.opticalFlowVector = resources[Flow];
+            fi.dilatedDepth = resources[Depth];
+            fi.dilatedMotionVectors = resources[Motion];
+            fi.reconstructedPrevNearestDepth = resources[PackedDepth];
+            fi.interpolationTime = 0.5f;
+            fi.reset = of.reset;
+            if (frame == 0) {
+                auto mismatch = fi;
+                mismatch.currentBackBuffer.description.format = compact
+                    ? FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT : FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM;
+                HARNESS_CHECK(ffxmFrameInterpolationContextDispatch(interp.get(), &mismatch) == FFXM_ERROR_INVALID_ARGUMENT);
+                auto badSize = fi;
+                badSize.currentBackBuffer.description.width = side / 2;
+                HARNESS_CHECK(ffxmFrameInterpolationContextDispatch(interp.get(), &badSize) == FFXM_ERROR_INVALID_ARGUMENT);
+                badSize = fi;
+                badSize.currentInterpolatedOutput.description.height = side / 2;
+                HARNESS_CHECK(ffxmFrameInterpolationContextDispatch(interp.get(), &badSize) == FFXM_ERROR_INVALID_ARGUMENT);
+                mismatch = fi;
+                mismatch.currentInterpolatedOutput.description.format = compactOutput
+                    ? FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT : FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM;
+                HARNESS_CHECK(ffxmFrameInterpolationContextDispatch(interp.get(), &mismatch) == FFXM_ERROR_INVALID_ARGUMENT);
+                auto badDepth = fi;
+                badDepth.reconstructedPrevNearestDepth.description.format = FFXM_SURFACE_FORMAT_R32_FLOAT;
+                HARNESS_CHECK(ffxmFrameInterpolationContextDispatch(interp.get(), &badDepth) == FFXM_ERROR_INVALID_ARGUMENT);
+            }
+            HARNESS_CHECK(ffxmFrameInterpolationContextDispatch(interp.get(), &fi) == FFXM_OK);
+            transition(Result, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferImageCopy region = {};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {side, side, 1};
+            s_pfnCmdCopyImageToBuffer(cmdBuffer, images[Result].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      readbackOutput.buffer, 1, &region);
+            transition(Result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+            transition(Scd, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferImageCopy scdRegion = {};
+            scdRegion.bufferOffset = scdOffset;
+            scdRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            scdRegion.imageExtent = {1, 1, 1};
+            s_pfnCmdCopyImageToBuffer(cmdBuffer, images[Scd].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      readbackOutput.buffer, 1, &scdRegion);
+            transition(Scd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+            HARNESS_CHECK(s_pfnEndCommandBuffer(cmdBuffer) == VK_SUCCESS);
+            VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &cmdBuffer;
+            HARNESS_CHECK(s_pfnQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+            HARNESS_CHECK(s_pfnQueueWaitIdle(queue) == VK_SUCCESS);
+            // Red channel on first frame, midpoint, disocclusion and explicit reset.
+            constexpr uint16_t expected[] = {0, 0x3800, 0, 0x3c00};
+            constexpr uint8_t expected8[] = {0, 128, 0, 255};
+            const auto* pixels = static_cast<const uint16_t*>(readbackOutput.mapped);
+            const auto* pixels8 = static_cast<const uint8_t*>(readbackOutput.mapped);
+            bool matches = true;
+            for (uint32_t p = 0; p < side * side; ++p) {
+                if (compactOutput)
+                    matches &= pixels8[4*p] == expected8[frame] || (frame == 1 && pixels8[4*p] == 127);
+                else
+                    matches &= pixels[4*p] == expected[frame];
+            }
+            HARNESS_CHECK(matches);
+            // 64x64 -> 16x16 quarter-res -> 2x2 mip3 workgroups (4 total).
+            // Pre-filled sentinel 99 must clear to 0 on reset, and count all 4 changed tiles
+            // (not accumulate across frames) when R+G toggles 0<->1.
+            constexpr uint32_t expectedScd[] = {0u, 4u, 4u, 0u};
+            uint32_t scdValue = 0xFFFFFFFFu;
+            std::memcpy(&scdValue, static_cast<const uint8_t*>(readbackOutput.mapped) + scdOffset, sizeof(uint32_t));
+            HARNESS_CHECK(scdValue == expectedScd[frame]);
+        }
+        HARNESS_CHECK(ffxmFrameInterpolationContextDestroy(interp.get()) == FFXM_OK);
+        HARNESS_CHECK(ffxmOpticalflowContextDestroy(flow.get()) == FFXM_OK);
+        for (auto& img : images) DestroyImage(device, &img);
+    }
+
+    DestroyBuffer(device, &readbackOutput);
 }
+
+} // namespace

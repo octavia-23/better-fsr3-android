@@ -35,10 +35,10 @@ else()
 endif()
 set(FFXM_USE_PREBUILT_SHADERS ${FFXM_PREBUILT_SHADERS_DEFAULT} CACHE BOOL "Use the checked-in prebuilt SPIR-V shader blobs instead of compiling shaders.")
 
-if(NOT WIN32 AND NOT FFXM_USE_PREBUILT_SHADERS)
+if(NOT WIN32 AND NOT FFXM_USE_PREBUILT_SHADERS AND NOT FFXM_USE_GLSL_SHADERS)
     message(FATAL_ERROR
-        "FFXM_USE_PREBUILT_SHADERS=OFF requires a Windows host: tools/bin/FidelityFX_SC.exe, "
-        "dxcompiler.dll and glslangValidator.exe are Windows x86-64 binaries.")
+        "FFXM_USE_PREBUILT_SHADERS=OFF on non-Windows hosts requires -DFFXM_USE_GLSL_SHADERS=ON "
+        "(which compiles GLSL shaders cross-platform via tools/compile_glsl_shaders.py and glslc).")
 endif()
 
 # Resolve Vulkan entry points through volk. On Android the NDK ships libvulkan.so
@@ -116,15 +116,21 @@ list(APPEND SRC "${FFXM_COMPONENTS_PATH}/fsr2/ffxm_fsr2.cpp")
 list(APPEND SRC "${FFXM_COMPONENTS_PATH}/fsr3upscaler/ffxm_fsr3upscaler.cpp")
 list(APPEND SRC "${FFXM_COMPONENTS_PATH}/opticalflow/ffxm_opticalflow.cpp")
 list(APPEND SRC "${FFXM_COMPONENTS_PATH}/frameinterpolation/ffxm_frameinterpolation.cpp")
+list(APPEND SRC "${FFXM_COMPONENTS_PATH}/frameinterpolation/ffxm_frame_pacer.cpp")
 
 add_library(Arm_ASR_api ${SRC})
+add_library(arm_asr::api ALIAS Arm_ASR_api)
 
 target_include_directories(Arm_ASR_api PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${FFXM_INCLUDE_PATH}
-    ${FFXM_HOST_PATH}
-    ${FFXM_GPU_PATH}
-    ${FFXM_HOST_BACKENDS_PATH}/vk)
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${FFXM_INCLUDE_PATH}>
+    $<BUILD_INTERFACE:${FFXM_HOST_PATH}>
+    $<BUILD_INTERFACE:${FFXM_GPU_PATH}>
+    $<BUILD_INTERFACE:${FFXM_HOST_BACKENDS_PATH}/vk>
+    $<INSTALL_INTERFACE:include>
+    $<INSTALL_INTERFACE:include/host>
+    $<INSTALL_INTERFACE:include/gpu>
+    $<INSTALL_INTERFACE:include/host/backends/vk>)
 
 target_compile_features(Arm_ASR_api PUBLIC cxx_std_20)
 
@@ -204,5 +210,53 @@ if(BUILD_TESTING)
         target_link_libraries(test_image_quality PRIVATE log)
     endif()
     add_test(NAME test_image_quality COMMAND test_image_quality)
+    add_test(NAME test_image_performance COMMAND test_image_quality performance)
+    add_test(NAME test_image_spd_quads COMMAND test_image_quality performance quads)
+    add_test(NAME test_frame_generation COMMAND test_image_quality framegen)
+    set_tests_properties(test_image_quality test_image_performance test_image_spd_quads test_frame_generation
+                         PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# ------------------------------------------------------
+# Consumer Packaging (install() / export() / find_package(ArmASR))
+option(FFXM_INSTALL "Generate CMake install and export targets for ArmASR." ${PROJECT_IS_TOP_LEVEL})
+if(FFXM_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    set(_arm_asr_export_targets Arm_ASR_api)
+    if(TARGET Arm_ASR_backend)
+        list(APPEND _arm_asr_export_targets Arm_ASR_backend)
+    endif()
+
+    install(TARGETS ${_arm_asr_export_targets}
+        EXPORT ArmASRTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+    install(DIRECTORY ${FFXM_INCLUDE_PATH}/
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+    install(EXPORT ArmASRTargets
+        FILE ArmASRTargets.cmake
+        NAMESPACE arm_asr::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ArmASR)
+
+    configure_package_config_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ArmASRConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/ArmASRConfig.cmake
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ArmASR)
+
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/ArmASRConfigVersion.cmake
+        VERSION 3.1.4
+        COMPATIBILITY SameMajorVersion)
+
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/ArmASRConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/ArmASRConfigVersion.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ArmASR)
 endif()
 

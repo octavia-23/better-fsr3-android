@@ -1,4 +1,8 @@
-**Reporting vulnerabilities**
+# Reporting vulnerabilities
+
+For changes specific to this independent fork, use [GitHub private vulnerability reporting](https://github.com/octavia-23/better-fsr3-android/security/advisories/new) if enabled. Otherwise, ask the maintainer for a private channel without posting technical details publicly.
+
+## Upstream Arm code
 
 Arm takes security issues seriously and welcomes feedback from researchers and the security community in order to improve the security of its products and services. We operate a coordinated disclosure policy for disclosing vulnerabilities and other security issues.
 
@@ -6,7 +10,7 @@ Security issues can be complex and one single timescale doesn't fit all circumst
 
 **Report**
 
-For all security issues, contact Arm by email at [arm-security@arm.com](mailto:arm-security@arm.com).
+For issues affecting upstream Arm code, contact Arm by email at [arm-security@arm.com](mailto:arm-security@arm.com).
 
 **Secure submission using PGP**
 

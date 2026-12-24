@@ -11,6 +11,7 @@
 #include <vector>
 #include <map>
 #include <set>
+#include <mutex>
 #include <cstdint>
 
 #define FFXM_CPU
@@ -32,6 +33,7 @@
 #include "host/ffxm_opticalflow.h"
 #include "src/components/opticalflow/ffxm_opticalflow_private.h"
 #include "host/ffxm_frameinterpolation.h"
+#include "host/ffxm_frame_pacer.h"
 #include "src/components/frameinterpolation/ffxm_frameinterpolation_private.h"
 #include "swapchain_frame_generator.h"
 
@@ -475,6 +477,8 @@ static bool s_DestroyBackendContextCalled = false;
 static FfxmUInt32 s_CreatedContextId = 0;
 static FfxmUInt32 s_DestroyedContextId = 0;
 static bool s_Fp16SupportMock = true;
+static bool s_QuadSupportMock = false;
+static int s_QuadPipelineCount = 0;
 static FfxmErrorCode s_CreateBackendContextResult = FFXM_OK;
 static bool s_BackendContextActive = false;
 static int s_CallSequenceNumber = 0;
@@ -546,6 +550,7 @@ static FfxmErrorCode MockGetDeviceCapabilities(FfxmInterface* backendInterface, 
 
     if (deviceCapabilities) {
         deviceCapabilities->fp16Supported = s_Fp16SupportMock;
+        deviceCapabilities->computeQuadSupported = s_QuadSupportMock;
         deviceCapabilities->raytracingSupported = false;
     }
     return FFXM_OK;
@@ -732,6 +737,10 @@ static FfxmErrorCode MockCreatePipeline(
     }
 
     FfxmShaderBlob shaderBlob = {};
+    if (effect == FFXM_EFFECT_FSR3UPSCALER && (permutationOptions & FSR3UPSCALER_SHADER_PERMUTATION_SPD_QUADS)) {
+        TEST_CHECK(pass == FFXM_FSR3UPSCALER_PASS_LUMA_PYRAMID || pass == FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE_PYRAMID);
+        ++s_QuadPipelineCount;
+    }
     FfxmErrorCode err = arm::ffxmGetPermutationBlobByIndex(effect, pass, permutationOptions, &shaderBlob);
     if (err == FFXM_OK && shaderBlob.data != nullptr) {
         outPipeline->pipeline = reinterpret_cast<FfxmPipeline>(static_cast<uintptr_t>(0x1000 + s_CreatePipelineCallCount * 0x100));
@@ -876,6 +885,8 @@ static FfxmErrorCode MockUnregisterResources(FfxmInterface* backendInterface, Ff
 static void ResetMockState()
 {
     s_GetDeviceCapsCalled = false;
+    s_QuadPipelineCount = 0;
+    s_QuadSupportMock = false;
     s_CreateBackendContextCalled = false;
     s_DestroyBackendContextCalled = false;
     s_CreatedContextId = 0;
@@ -1054,6 +1065,26 @@ void TestContextSizeAndAlignment()
     TEST_CHECK(sizeof(FfxmFsr3UpscalerContext) >= sizeof(FfxmFsr3UpscalerContext_Private));
     TEST_CHECK(alignof(FfxmFsr3UpscalerContext) >= alignof(FfxmFsr3UpscalerContext_Private));
     std::cout << "PASS: Context Size and Alignment verified." << std::endl;
+}
+
+static void TestPyramidSelection()
+{
+    for (bool supported : {false, true}) {
+        for (bool requested : {false, true}) {
+            ResetMockState();
+            s_QuadSupportMock = supported;
+            FfxmFsr3UpscalerContext context = {};
+            FfxmFsr3UpscalerContextDescription desc = {};
+            desc.maxRenderSize = {960, 540};
+            desc.maxUpscaleSize = {1920, 1080};
+            desc.flags = requested ? FFXM_FSR3UPSCALER_ENABLE_SPD_QUADS : 0;
+            SetupMockInterface(&desc.backendInterface);
+            TEST_CHECK(ffxmFsr3UpscalerContextCreate(&context, &desc) == FFXM_OK);
+            TEST_CHECK(s_QuadPipelineCount == ((supported && requested) ? 2 : 0));
+            TEST_CHECK(ffxmFsr3UpscalerContextDestroy(&context) == FFXM_OK);
+        }
+    }
+    ResetMockState();
 }
 
 // 2. Successful Context Creation & Resource Allocation
@@ -1321,18 +1352,32 @@ void TestProtectedUnfinishedAPIs()
     FfxmErrorCode dispRes = ffxmFsr3UpscalerContextDispatch(&context, &dispDesc);
     TEST_CHECK(dispRes == FFXM_OK);
 
-    // Test GenerateReactive protection
+    // Test GenerateReactive pass scheduling
+    FfxmResource dummyRes = {};
+    dummyRes.resource = reinterpret_cast<void*>(0x5678);
+    dummyRes.description.type = FFXM_RESOURCE_TYPE_TEXTURE2D;
+    dummyRes.description.format = FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    dummyRes.description.width = 1280;
+    dummyRes.description.height = 720;
+
     FfxmFsr3UpscalerGenerateReactiveDescription genDesc = {};
     genDesc.commandList = dummyCmdList;
+    genDesc.colorOpaqueOnly = dummyRes;
+    genDesc.colorPreUpscale = dummyRes;
+    genDesc.outReactive = dummyRes;
+    genDesc.renderSize = { 1280, 720 };
     genDesc.scale = 0.5f;
     genDesc.cutoffThreshold = 0.2f;
     genDesc.binaryValue = 1.0f;
 
+    const size_t jobsBefore = s_ScheduledGpuJobs.size();
     FfxmErrorCode genRes = ffxmFsr3UpscalerContextGenerateReactiveMask(&context, &genDesc);
-    TEST_CHECK(genRes == FFXM_ERROR_INCOMPLETE_INTERFACE);
+    TEST_CHECK(genRes == FFXM_OK);
+    TEST_CHECK(s_ScheduledGpuJobs.size() > jobsBefore);
+    TEST_CHECK(s_UnregisterResourcesCallCount > 0);
 
     TEST_CHECK(ffxmFsr3UpscalerContextDestroy(&context) == FFXM_OK);
-    std::cout << "PASS: Dispatch executes PrepareInputs pass successfully (FFXM_OK); unfinished GenerateReactive API explicitly returns FFXM_ERROR_INCOMPLETE_INTERFACE." << std::endl;
+    std::cout << "PASS: Dispatch and GenerateReactive both schedule GPU jobs (FFXM_OK)." << std::endl;
 }
 
 // 10. Non-tautological Constant-Buffer Staging & Adapter Verification
@@ -1441,15 +1486,26 @@ void TestConstantBufferStagingSlots()
         &expectedRcas, sizeof(expectedRcas)) == 0);
 
     // Part D: Verify Production GenerateReactive Stages Slot 3 (GENREACTIVE)
+    FfxmResource dummyRes = {};
+    dummyRes.resource = reinterpret_cast<void*>(0x5678);
+    dummyRes.description.type = FFXM_RESOURCE_TYPE_TEXTURE2D;
+    dummyRes.description.format = FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    dummyRes.description.width = 1280;
+    dummyRes.description.height = 720;
+
     FfxmFsr3UpscalerGenerateReactiveDescription genDesc = {};
     genDesc.commandList = dummyCmdList;
+    genDesc.colorOpaqueOnly = dummyRes;
+    genDesc.colorPreUpscale = dummyRes;
+    genDesc.outReactive = dummyRes;
+    genDesc.renderSize = { 1280, 720 };
     genDesc.scale = 0.75f;
     genDesc.cutoffThreshold = 0.35f;
     genDesc.binaryValue = 0.9f;
     genDesc.flags = 0x03;
 
     FfxmErrorCode genRes = ffxmFsr3UpscalerContextGenerateReactiveMask(&context, &genDesc);
-    TEST_CHECK(genRes == FFXM_ERROR_INCOMPLETE_INTERFACE); // protected until Milestone 3
+    TEST_CHECK(genRes == FFXM_OK);
 
     Fsr3UpscalerGenerateReactiveConstants expectedGen = {};
     expectedGen.scale = genDesc.scale;
@@ -1958,7 +2014,7 @@ void TestM3PrepareInputsPassExecution()
     SetupMockInterface(&desc.backendInterface);
 
     TEST_CHECK(ffxmFsr3UpscalerContextCreate(&context, &desc) == FFXM_OK);
-    TEST_CHECK(s_CreatePipelineCallCount == 7);
+    TEST_CHECK(s_CreatePipelineCallCount == 11);
 
     FfxmFsr3UpscalerContext_Private* priv = reinterpret_cast<FfxmFsr3UpscalerContext_Private*>(&context);
     TEST_CHECK(priv->pipelinePrepareInputs.pipeline != nullptr);
@@ -3622,7 +3678,7 @@ static void TestM3LumaInstabilityAndAccumulatePipelines()
         SetupMockInterface(&desc.backendInterface);
 
         TEST_CHECK(ffxmFsr3UpscalerContextCreate(&context, &desc) == FFXM_OK);
-        TEST_CHECK(s_CreatePipelineCallCount == 7);
+        TEST_CHECK(s_CreatePipelineCallCount == 11);
 
         FfxmFsr3UpscalerContext_Private* priv = reinterpret_cast<FfxmFsr3UpscalerContext_Private*>(&context);
         TEST_CHECK(priv->pipelinePrepareInputs.pipeline != nullptr);
@@ -3634,11 +3690,11 @@ static void TestM3LumaInstabilityAndAccumulatePipelines()
         TEST_CHECK(priv->pipelineAccumulate.pipeline != nullptr);
 
         TEST_CHECK(ffxmFsr3UpscalerContextDestroy(&context) == FFXM_OK);
-        TEST_CHECK(s_DestroyPipelineCallCount == 7);
+        TEST_CHECK(s_DestroyPipelineCallCount == 11);
         VerifyOccurrenceAwareResourceBalance();
     }
 
-    std::cout << "PASS: All 7 compute passes, permutations, and pipeline rollback behaviors verified." << std::endl;
+    std::cout << "PASS: All 11 compute passes, permutations, and pipeline rollback behaviors verified." << std::endl;
 }
 
 static void TestM3ComputeLumaInstabilityAndAccumulate()
@@ -4721,7 +4777,6 @@ namespace {
 struct MockVulkanState {
     bool inFlightFenceSignaled[arm::SwapchainSync::kFramesInFlight] = { true, true };
     bool acquireSemaphoreSignaled[arm::SwapchainSync::kFramesInFlight] = { false, false };
-    bool releaseSemaphoreSignaled[arm::SwapchainSync::kFramesInFlight] = { false, false };
     bool commandBufferRecording[arm::SwapchainSync::kFramesInFlight] = { false, false };
     uint32_t currentImageIndex = 0;
 
@@ -4899,10 +4954,54 @@ static void TestM39SwapchainAcquisitionAndAbortSynchronization()
     std::vector<VkImage> dummyImages = { makeMockHandle<VkImage>(0x10), makeMockHandle<VkImage>(0x11) };
     VkCommandBuffer dummyCmds[2] = { (VkCommandBuffer)(uintptr_t)0x20, (VkCommandBuffer)(uintptr_t)0x21 };
     VkSemaphore dummyAcq[2] = { makeMockHandle<VkSemaphore>(0x30), makeMockHandle<VkSemaphore>(0x31) };
-    VkSemaphore dummyRel[2] = { makeMockHandle<VkSemaphore>(0x40), makeMockHandle<VkSemaphore>(0x41) };
+    std::vector<VkSemaphore> dummyRel = { makeMockHandle<VkSemaphore>(0x40), makeMockHandle<VkSemaphore>(0x41) };
     VkFence dummyFences[2] = { makeMockHandle<VkFence>(0x50), makeMockHandle<VkFence>(0x51) };
 
     sync.init(dummyDevice, dummyQueue, dummySwapchain, dummyImages, dummyCmds, dummyAcq, dummyRel, dummyFences);
+
+    // Two frame slots can cycle while three presentation waits remain pending.
+    // Model consumption of a wait only when its image is acquired again.
+    {
+        static VkSemaphore pendingPresent[3];
+        static VkSemaphore submittedSignal;
+        std::fill(std::begin(pendingPresent), std::end(pendingPresent), VK_NULL_HANDLE);
+        auto delayedPresent = fn;
+        delayedPresent.vkAcquireNextImageKHR = [](VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore,
+                                                  VkFence, uint32_t* index) -> VkResult {
+            *index = s_MockVk.currentImageIndex;
+            pendingPresent[*index] = VK_NULL_HANDLE;
+            return VK_SUCCESS;
+        };
+        delayedPresent.vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo* submit, VkFence) -> VkResult {
+            submittedSignal = submit->pSignalSemaphores[0];
+            for (VkSemaphore pending : pendingPresent)
+                TEST_CHECK(pending != submittedSignal);
+            return VK_SUCCESS;
+        };
+        delayedPresent.vkQueuePresentKHR = [](VkQueue, const VkPresentInfoKHR* present) -> VkResult {
+            TEST_CHECK(present->pWaitSemaphores[0] == submittedSignal);
+            pendingPresent[present->pImageIndices[0]] = submittedSignal;
+            return VK_SUCCESS;
+        };
+
+        auto images = dummyImages;
+        images.push_back(makeMockHandle<VkImage>(0x12));
+        auto presentSemaphores = dummyRel;
+        presentSemaphores.push_back(makeMockHandle<VkSemaphore>(0x42));
+        arm::SwapchainSync delayed;
+        delayed.setVulkanFunctions(delayedPresent);
+        delayed.init(dummyDevice, dummyQueue, dummySwapchain, images, dummyCmds,
+                     dummyAcq, presentSemaphores, dummyFences);
+        for (uint32_t requested : {2u, 0u, 1u, 2u}) {
+            s_MockVk.currentImageIndex = requested;
+            uint32_t image = UINT32_MAX;
+            TEST_CHECK(delayed.beginFrame(&image));
+            TEST_CHECK(image == requested);
+            TEST_CHECK(image == 0 ? delayed.abortFrame(image) : delayed.endFrame(image));
+            TEST_CHECK(pendingPresent[image] == presentSemaphores[image]);
+        }
+        s_MockVk = MockVulkanState();
+    }
 
     // 1. Fault injection: vkWaitForFences failure
     s_MockVk.waitForFencesResult = VK_TIMEOUT;
@@ -5257,7 +5356,8 @@ static void TestM39VulkanBackendTransactionalRecovery()
 
     const FfxmUInt32 startDynView = arm::ffxmTestGetNextDynamicResourceViewVK(&backendInterface, effectContextId0, 0);
 
-    // 1. Register several dynamic image resources (5 views total)
+    // 1. Register several dynamic image resources (5 ring slots; 3 unique cached VkImageViews since
+    //    1-mip UAV textures share the identical SRV and UAV mip-0 view via the dynamic view cache)
     FfxmResourceInternal dynOut1, dynOut2, dynOut3;
     s_MockCreateViewCount = 0;
     s_MockDestroyViewCount = 0;
@@ -5266,7 +5366,7 @@ static void TestM39VulkanBackendTransactionalRecovery()
     TEST_CHECK(backendInterface.fpRegisterResource(&backendInterface, &dynColor, effectContextId0, &dynOut1) == FFXM_OK);
     TEST_CHECK(backendInterface.fpRegisterResource(&backendInterface, &dynDepth, effectContextId0, &dynOut2) == FFXM_OK);
     TEST_CHECK(backendInterface.fpRegisterResource(&backendInterface, &dynMV, effectContextId0, &dynOut3) == FFXM_OK);
-    TEST_CHECK(s_MockCreateViewCount == 5);
+    TEST_CHECK(s_MockCreateViewCount == 3);
     TEST_CHECK(arm::ffxmTestGetNextDynamicResourceViewVK(&backendInterface, effectContextId0, 0) == startDynView - 5);
 
     // 2. Fail dispatch after all their views have been allocated
@@ -5279,13 +5379,13 @@ static void TestM39VulkanBackendTransactionalRecovery()
     // 3. Run failure cleanup
     TEST_CHECK(backendInterface.fpUnregisterResources(&backendInterface, cmdList, effectContextId0) == FFXM_OK);
 
-    // 4. Verify all temporary views are reclaimed
-    TEST_CHECK(s_MockDestroyViewCount == 5);
+    // 4. Verify all uncommitted views are evicted and destroyed
+    TEST_CHECK(s_MockDestroyViewCount == 3);
 
     // 5. Verify view allocation counter returns to its original position
     TEST_CHECK(arm::ffxmTestGetNextDynamicResourceViewVK(&backendInterface, effectContextId0, 0) == startDynView);
 
-    // 6. Repeat failed dispatch 50 times without exhausting the view region
+    // 6. Repeat failed dispatch 50 times without exhausting the view region or leaking cache entries
     for (int rep = 0; rep < 50; ++rep) {
         s_MockCreateViewCount = 0;
         s_MockDestroyViewCount = 0;
@@ -5293,7 +5393,7 @@ static void TestM39VulkanBackendTransactionalRecovery()
         TEST_CHECK(backendInterface.fpRegisterResource(&backendInterface, &dynColor, effectContextId0, &dynOut1) == FFXM_OK);
         TEST_CHECK(backendInterface.fpRegisterResource(&backendInterface, &dynDepth, effectContextId0, &dynOut2) == FFXM_OK);
         TEST_CHECK(backendInterface.fpRegisterResource(&backendInterface, &dynMV, effectContextId0, &dynOut3) == FFXM_OK);
-        TEST_CHECK(s_MockCreateViewCount == 5);
+        TEST_CHECK(s_MockCreateViewCount == 3);
 
         scheduleTestJobs(1);
         arm::ffxmSetTestJobExecutionHookVK([](FfxmUInt32, const FfxmGpuJobDescription*) -> FfxmErrorCode {
@@ -5302,7 +5402,7 @@ static void TestM39VulkanBackendTransactionalRecovery()
         TEST_CHECK(backendInterface.fpExecuteGpuJobs(&backendInterface, cmdList) == FFXM_ERROR_BACKEND_API_ERROR);
         TEST_CHECK(backendInterface.fpUnregisterResources(&backendInterface, cmdList, effectContextId0) == FFXM_OK);
 
-        TEST_CHECK(s_MockDestroyViewCount == 5);
+        TEST_CHECK(s_MockDestroyViewCount == 3);
         TEST_CHECK(arm::ffxmTestGetNextDynamicResourceViewVK(&backendInterface, effectContextId0, 0) == startDynView);
     }
 
@@ -5312,7 +5412,7 @@ static void TestM39VulkanBackendTransactionalRecovery()
     TEST_CHECK(backendInterface.fpRegisterResource(&backendInterface, &dynColor, effectContextId0, &dynOut1) == FFXM_OK);
     TEST_CHECK(backendInterface.fpRegisterResource(&backendInterface, &dynDepth, effectContextId0, &dynOut2) == FFXM_OK);
     TEST_CHECK(backendInterface.fpRegisterResource(&backendInterface, &dynMV, effectContextId0, &dynOut3) == FFXM_OK);
-    TEST_CHECK(s_MockCreateViewCount == 5);
+    TEST_CHECK(s_MockCreateViewCount == 3);
 
     scheduleTestJobs(1);
     arm::ffxmSetTestJobExecutionHookVK([](FfxmUInt32, const FfxmGpuJobDescription*) -> FfxmErrorCode {
@@ -5321,28 +5421,29 @@ static void TestM39VulkanBackendTransactionalRecovery()
     TEST_CHECK(backendInterface.fpExecuteGpuJobs(&backendInterface, cmdList) == FFXM_OK);
     TEST_CHECK(backendInterface.fpUnregisterResources(&backendInterface, cmdList, effectContextId0) == FFXM_OK);
 
-    // 8. Verify previously submitted frame views remain untouched
+    // 8. Verify previously submitted frame views remain untouched (warm in cache)
     TEST_CHECK(s_MockDestroyViewCount == 0); // Preserved for GPU
 
     // 9. Verify descriptor-ring advancement only after successful completion
     TEST_CHECK(arm::ffxmTestGetEffectContextFrameIndexVK(&backendInterface, effectContextId0) == 0);
 
     // 10. Verify resource-registration failures also reclaim any partially created views
-    // Fail on the 3rd view creation (during dynDepth SRV creation)
+    // Clear cache so dynColor/dynDepth create fresh views; fail on the 2nd view creation (dynDepth SRV)
+    arm::ffxmInvalidateImageViewCacheVK(&backendInterface, VK_NULL_HANDLE);
     const FfxmUInt32 step10StartDynView = arm::ffxmTestGetNextDynamicResourceViewVK(&backendInterface, effectContextId0, 0);
     s_MockCreateViewCount = 0;
     s_MockDestroyViewCount = 0;
-    s_FailOnCreateViewCount = 3;
+    s_FailOnCreateViewCount = 2;
 
     TEST_CHECK(backendInterface.fpRegisterResource(&backendInterface, &dynColor, effectContextId0, &dynOut1) == FFXM_OK);
-    TEST_CHECK(s_MockCreateViewCount == 2);
+    TEST_CHECK(s_MockCreateViewCount == 1);
 
     FfxmErrorCode failReg = backendInterface.fpRegisterResource(&backendInterface, &dynDepth, effectContextId0, &dynOut2);
     TEST_CHECK(failReg == FFXM_ERROR_BACKEND_API_ERROR);
 
-    // Cleanup reclaims all views created so far (2 from dynColor, plus any partials)
+    // Cleanup reclaims all uncommitted views created so far (1 unique cached view from dynColor)
     TEST_CHECK(backendInterface.fpUnregisterResources(&backendInterface, cmdList, effectContextId0) == FFXM_OK);
-    TEST_CHECK(s_MockDestroyViewCount == 2);
+    TEST_CHECK(s_MockDestroyViewCount == 1);
     TEST_CHECK(arm::ffxmTestGetNextDynamicResourceViewVK(&backendInterface, effectContextId0, 0) == step10StartDynView);
 
     // Teardown
@@ -5512,7 +5613,7 @@ static void TestM3FinalizationVerification()
         std::vector<VkImage> dummyImages = { makeMockHandle<VkImage>(0x10), makeMockHandle<VkImage>(0x11) };
         VkCommandBuffer dummyCmds[2] = { (VkCommandBuffer)(uintptr_t)0x20, (VkCommandBuffer)(uintptr_t)0x21 };
         VkSemaphore dummyAcq[2] = { makeMockHandle<VkSemaphore>(0x30), makeMockHandle<VkSemaphore>(0x31) };
-        VkSemaphore dummyRel[2] = { makeMockHandle<VkSemaphore>(0x40), makeMockHandle<VkSemaphore>(0x41) };
+        std::vector<VkSemaphore> dummyRel = { makeMockHandle<VkSemaphore>(0x40), makeMockHandle<VkSemaphore>(0x41) };
         VkFence dummyFences[2] = { makeMockHandle<VkFence>(0x50), makeMockHandle<VkFence>(0x51) };
 
         auto makeSync = [&]() -> arm::SwapchainSync {
@@ -5570,27 +5671,7 @@ static void TestM3FinalizationVerification()
             TEST_CHECK(dummyAcq[0] == makeMockHandle<VkSemaphore>(0x30));
         }
 
-        // Case D: vkCreateSemaphore (release semaphore) fails -> temporary fence and acquire sem destroyed
-        {
-            s_MockVk = MockVulkanState();
-            arm::SwapchainSync syncD = makeSync();
-
-            s_MockVk.failOnCreateSemaphoreIndex = 2; // 2nd semaphore created in resetFrameSyncObjects fails
-            uint32_t destroyFencesBefore = s_MockVk.destroyFenceCount;
-            uint32_t destroySemaphoresBefore = s_MockVk.destroySemaphoreCount;
-
-            TEST_CHECK(syncD.resetFrameSyncObjects(0) == false);
-            TEST_CHECK(syncD.isDeviceLost() == false);
-            TEST_CHECK(syncD.isRecoveryFailed() == true);
-            TEST_CHECK(syncD.isTerminalError() == true);
-            // Both the temporary fence and the temporary acquire semaphore were destroyed!
-            TEST_CHECK(s_MockVk.destroyFenceCount == destroyFencesBefore + 1);
-            TEST_CHECK(s_MockVk.destroySemaphoreCount == destroySemaphoresBefore + 1);
-            // Array still points to original handles
-            TEST_CHECK(dummyRel[0] == makeMockHandle<VkSemaphore>(0x40));
-        }
-
-        // Case E: Successful resetFrameSyncObjects
+        // Case D: Successful resetFrameSyncObjects
         {
             s_MockVk = MockVulkanState();
             arm::SwapchainSync syncE = makeSync();
@@ -5600,13 +5681,13 @@ static void TestM3FinalizationVerification()
 
             TEST_CHECK(syncE.resetFrameSyncObjects(0) == true);
             TEST_CHECK(syncE.isTerminalError() == false);
-            // Old fence and 2 old semaphores were destroyed after swap
+            // Only the old fence and frame acquire semaphore were replaced
             TEST_CHECK(s_MockVk.destroyFenceCount == destroyFencesBefore + 1);
-            TEST_CHECK(s_MockVk.destroySemaphoreCount == destroySemaphoresBefore + 2);
+            TEST_CHECK(s_MockVk.destroySemaphoreCount == destroySemaphoresBefore + 1);
             // Array points to new handles
             TEST_CHECK(dummyFences[0] != makeMockHandle<VkFence>(0x50));
             TEST_CHECK(dummyAcq[0] != makeMockHandle<VkSemaphore>(0x30));
-            TEST_CHECK(dummyRel[0] != makeMockHandle<VkSemaphore>(0x40));
+            TEST_CHECK(syncE.presentSemaphore(0) == dummyRel[0]);
         }
 
         // --- Subtest 30.5: abortFrame error & device loss handling ---
@@ -5788,7 +5869,7 @@ static void TestM3FinalCloseoutVulkanLifetimeAndRecovery()
         };
         VkCommandBuffer dummyCmds[2] = { makeMockHandle<VkCommandBuffer>(0x100), makeMockHandle<VkCommandBuffer>(0x101) };
         VkSemaphore dummyAcq[2] = { makeMockHandle<VkSemaphore>(0x30), makeMockHandle<VkSemaphore>(0x31) };
-        VkSemaphore dummyRel[2] = { makeMockHandle<VkSemaphore>(0x40), makeMockHandle<VkSemaphore>(0x41) };
+        std::vector<VkSemaphore> dummyRel = { makeMockHandle<VkSemaphore>(0x40), makeMockHandle<VkSemaphore>(0x41) };
         VkFence dummyFences[2] = { makeMockHandle<VkFence>(0x50), makeMockHandle<VkFence>(0x51) };
 
         arm::SwapchainSync::VulkanFunctions fn;
@@ -5852,13 +5933,13 @@ static void TestM3FinalCloseoutVulkanLifetimeAndRecovery()
         TEST_CHECK(sync.resetFrameSyncObjects(99) == false);
         TEST_CHECK(sync.inFlightFence(2) == VK_NULL_HANDLE);
         TEST_CHECK(sync.acquireSemaphore(2) == VK_NULL_HANDLE);
-        TEST_CHECK(sync.releaseSemaphore(2) == VK_NULL_HANDLE);
+        TEST_CHECK(sync.presentSemaphore(2) == VK_NULL_HANDLE);
         TEST_CHECK(sync.commandBuffer(2) == VK_NULL_HANDLE);
 
         // Valid inspection within bounds
         TEST_CHECK(sync.inFlightFence(0) != VK_NULL_HANDLE);
         TEST_CHECK(sync.acquireSemaphore(0) != VK_NULL_HANDLE);
-        TEST_CHECK(sync.releaseSemaphore(0) != VK_NULL_HANDLE);
+        TEST_CHECK(sync.presentSemaphore(0) != VK_NULL_HANDLE);
         TEST_CHECK(sync.commandBuffer(0) != VK_NULL_HANDLE);
 
         // 5. Verification of non-terminal OUT_OF_DATE / SUBOPTIMAL handling
@@ -5883,7 +5964,7 @@ static void TestM3FinalCloseoutVulkanLifetimeAndRecovery()
         };
         VkCommandBuffer dummyCmds[2] = { makeMockHandle<VkCommandBuffer>(0x100), makeMockHandle<VkCommandBuffer>(0x101) };
         VkSemaphore dummyAcq[2] = { makeMockHandle<VkSemaphore>(0x30), makeMockHandle<VkSemaphore>(0x31) };
-        VkSemaphore dummyRel[2] = { makeMockHandle<VkSemaphore>(0x40), makeMockHandle<VkSemaphore>(0x41) };
+        std::vector<VkSemaphore> dummyRel = { makeMockHandle<VkSemaphore>(0x40), makeMockHandle<VkSemaphore>(0x41) };
         VkFence dummyFences[2] = { makeMockHandle<VkFence>(0x50), makeMockHandle<VkFence>(0x51) };
 
         arm::SwapchainSync::VulkanFunctions fn;
@@ -5958,7 +6039,7 @@ static void TestM3FinalCloseoutVulkanLifetimeAndRecovery()
         };
         VkCommandBuffer dummyCmds[2] = { makeMockHandle<VkCommandBuffer>(0x100), makeMockHandle<VkCommandBuffer>(0x101) };
         VkSemaphore dummyAcq[2] = { makeMockHandle<VkSemaphore>(0x30), makeMockHandle<VkSemaphore>(0x31) };
-        VkSemaphore dummyRel[2] = { makeMockHandle<VkSemaphore>(0x40), makeMockHandle<VkSemaphore>(0x41) };
+        std::vector<VkSemaphore> dummyRel = { makeMockHandle<VkSemaphore>(0x40), makeMockHandle<VkSemaphore>(0x41) };
         VkFence dummyFences[2] = { makeMockHandle<VkFence>(0x50), makeMockHandle<VkFence>(0x51) };
 
         arm::SwapchainSync::VulkanFunctions fn;
@@ -6085,7 +6166,7 @@ static void TestM3FinalCloseoutVulkanLifetimeAndRecovery()
         arm::SwapchainSync sync;
         sync.init(makeMockHandle<VkDevice>(0x1), makeMockHandle<VkQueue>(0x2),
                   makeMockHandle<VkSwapchainKHR>(0x3), { makeMockHandle<VkImage>(0x10) },
-                  nullptr, nullptr, nullptr, nullptr);
+                  nullptr, nullptr, {}, nullptr);
 
         TEST_CHECK(sync.isDeviceLost() == false);
         TEST_CHECK(sync.isSurfaceLost() == false);
@@ -6099,7 +6180,7 @@ static void TestM3FinalCloseoutVulkanLifetimeAndRecovery()
         // Reset and notify surface loss
         sync.init(makeMockHandle<VkDevice>(0x1), makeMockHandle<VkQueue>(0x2),
                   makeMockHandle<VkSwapchainKHR>(0x3), { makeMockHandle<VkImage>(0x10) },
-                  nullptr, nullptr, nullptr, nullptr);
+                  nullptr, nullptr, {}, nullptr);
         TEST_CHECK(sync.isTerminalError() == false);
         sync.notifySurfaceLost();
         TEST_CHECK(sync.isSurfaceLost() == true);
@@ -6108,7 +6189,7 @@ static void TestM3FinalCloseoutVulkanLifetimeAndRecovery()
         // Reset and notify recovery failed
         sync.init(makeMockHandle<VkDevice>(0x1), makeMockHandle<VkQueue>(0x2),
                   makeMockHandle<VkSwapchainKHR>(0x3), { makeMockHandle<VkImage>(0x10) },
-                  nullptr, nullptr, nullptr, nullptr);
+                  nullptr, nullptr, {}, nullptr);
         sync.notifyRecoveryFailed();
         TEST_CHECK(sync.isRecoveryFailed() == true);
         TEST_CHECK(sync.isTerminalError() == true);
@@ -6131,7 +6212,7 @@ static void TestM3FinalCloseoutVulkanLifetimeAndRecovery()
         arm::SwapchainSync sync;
         sync.init(makeMockHandle<VkDevice>(0x1), makeMockHandle<VkQueue>(0x2),
                   makeMockHandle<VkSwapchainKHR>(0x3), { makeMockHandle<VkImage>(0x10) },
-                  nullptr, nullptr, nullptr, nullptr);
+                  nullptr, nullptr, {}, nullptr);
         sync.notifyDeviceLost();
 
         bool loopTerminatedImmediately = false;
@@ -6310,11 +6391,38 @@ void TestM4VulkanPartialInitializationCleanup()
         TEST_CHECK(ctx.isInitialized() == false);
     }
 
+    // Recreating the swapchain replaces its present semaphores and unwinds
+    // a partial allocation without leaving old bindings available to submit.
+    {
+        VkContext ctx;
+        VkContext::TestSeam seam;
+        ctx.setTestSeam(&seam);
+        ANativeWindow dummyWindow;
+        TEST_CHECK(ctx.init(&dummyWindow));
+        const VkSemaphore first = ctx.sync().presentSemaphore(0);
+        const VkSemaphore acquire = ctx.sync().acquireSemaphore(0);
+        TEST_CHECK(first != VK_NULL_HANDLE);
+        TEST_CHECK(ctx.recreateSwapchain(&dummyWindow));
+        TEST_CHECK(ctx.sync().presentSemaphore(0) != first);
+        TEST_CHECK(ctx.sync().acquireSemaphore(0) == acquire);
+        TEST_CHECK(seam.semaphoreDestructions == 2);
+        seam.failPresentSemaphoreIndex = 1;
+        TEST_CHECK(!ctx.recreateSwapchain(&dummyWindow));
+        TEST_CHECK(!ctx.sync().presentSemaphore(0));
+        TEST_CHECK(!ctx.sync().swapchain());
+        TEST_CHECK(seam.semaphoreDestructions == 5);
+        seam.failPresentSemaphoreIndex = -1;
+        TEST_CHECK(ctx.recreateSwapchain(&dummyWindow));
+        TEST_CHECK(ctx.sync().presentSemaphore(0) != VK_NULL_HANDLE);
+        ctx.destroy();
+        TEST_CHECK(seam.semaphoreDestructions == 9);
+    }
+
     // --- Subtest 32.7: Cleanup after partial frame-resource creation ---
     {
         VkContext ctx;
         VkContext::TestSeam seam;
-        // Fail on second semaphore: command pool + frame 0 semaphores were created
+        // Fail on the second acquire semaphore after allocating both present semaphores
         seam.failSemaphoreIndex = 1;
         ctx.setTestSeam(&seam);
 
@@ -6327,8 +6435,8 @@ void TestM4VulkanPartialInitializationCleanup()
         TEST_CHECK(seam.waitIdleCalls == 1);
         // 2. Command pool destroyed
         TEST_CHECK(seam.commandPoolDestructions == 1);
-        // 3. Exactly the 2 semaphores created for frame 0 destroyed
-        TEST_CHECK(seam.semaphoreDestructions == 2);
+        // 3. Both swapchain semaphores and the first acquire semaphore destroyed
+        TEST_CHECK(seam.semaphoreDestructions == 3);
         // 4. Swapchain destroyed
         TEST_CHECK(seam.swapchainDestructions == 1);
         // 5. Logical device destroyed
@@ -6407,7 +6515,7 @@ void TestM4VulkanPartialInitializationCleanup()
         std::vector<VkImage> mockImages = { makeMockHandle<VkImage>(0x201), makeMockHandle<VkImage>(0x202) };
         VkCommandBuffer mockCmds[2] = { makeMockHandle<VkCommandBuffer>(0x301), makeMockHandle<VkCommandBuffer>(0x302) };
         VkSemaphore mockAcq[2] = { makeMockHandle<VkSemaphore>(0x401), makeMockHandle<VkSemaphore>(0x402) };
-        VkSemaphore mockRel[2] = { makeMockHandle<VkSemaphore>(0x501), makeMockHandle<VkSemaphore>(0x502) };
+        std::vector<VkSemaphore> mockRel = { makeMockHandle<VkSemaphore>(0x501), makeMockHandle<VkSemaphore>(0x502) };
         VkFence mockFences[2] = { makeMockHandle<VkFence>(0x601), makeMockHandle<VkFence>(0x602) };
 
         sync.init(mockDev, mockQueue, mockSwapchain, mockImages, mockCmds, mockAcq, mockRel, mockFences);
@@ -6418,7 +6526,7 @@ void TestM4VulkanPartialInitializationCleanup()
         TEST_CHECK(sync.swapchain() == mockSwapchain);
         TEST_CHECK(sync.swapchainImages().size() == 2);
         TEST_CHECK(sync.callerAcquireSemaphores() == mockAcq);
-        TEST_CHECK(sync.callerReleaseSemaphores() == mockRel);
+        TEST_CHECK(sync.presentSemaphore(0) == mockRel[0]);
         TEST_CHECK(sync.callerInFlightFences() == mockFences);
         TEST_CHECK(sync.isDeviceLost() == true);
         TEST_CHECK(sync.isTerminalError() == true);
@@ -6431,7 +6539,7 @@ void TestM4VulkanPartialInitializationCleanup()
         TEST_CHECK(sync.swapchain() == VK_NULL_HANDLE);
         TEST_CHECK(sync.swapchainImages().empty() == true);
         TEST_CHECK(sync.callerAcquireSemaphores() == nullptr);
-        TEST_CHECK(sync.callerReleaseSemaphores() == nullptr);
+        TEST_CHECK(sync.presentSemaphore(0) == VK_NULL_HANDLE);
         TEST_CHECK(sync.callerInFlightFences() == nullptr);
         TEST_CHECK(sync.frame() == 0);
         TEST_CHECK(sync.isDeviceLost() == false);
@@ -7023,7 +7131,7 @@ static void TestPhase4CadenceAndSurfaceFlingerPacingStabilization()
         std::vector<VkImage> mockImages = { (VkImage)0x101, (VkImage)0x102, (VkImage)0x103 };
         VkCommandBuffer mockCmds[2] = { (VkCommandBuffer)0x201, (VkCommandBuffer)0x202 };
         VkSemaphore mockAcq[2] = { (VkSemaphore)0x301, (VkSemaphore)0x302 };
-        VkSemaphore mockRel[2] = { (VkSemaphore)0x401, (VkSemaphore)0x402 };
+        std::vector<VkSemaphore> mockRel = { (VkSemaphore)0x401, (VkSemaphore)0x402, (VkSemaphore)0x403 };
         VkFence mockFences[2] = { (VkFence)0x501, (VkFence)0x502 };
 
         sync.init(mockDevice, mockQueue, mockSwapchain, mockImages, mockCmds, mockAcq, mockRel, mockFences);
@@ -7083,7 +7191,7 @@ static void TestPhase4CadenceAndSurfaceFlingerPacingStabilization()
         std::vector<VkImage> mockImages = { (VkImage)0x101, (VkImage)0x102 };
         VkCommandBuffer mockCmds[2] = { (VkCommandBuffer)0x201, (VkCommandBuffer)0x202 };
         VkSemaphore mockAcq[2] = { (VkSemaphore)0x301, (VkSemaphore)0x302 };
-        VkSemaphore mockRel[2] = { (VkSemaphore)0x401, (VkSemaphore)0x402 };
+        std::vector<VkSemaphore> mockRel = { (VkSemaphore)0x401, (VkSemaphore)0x402 };
         VkFence mockFences[2] = { (VkFence)0x501, (VkFence)0x502 };
 
         sync.init(mockDevice, mockQueue, mockSwapchain, mockImages, mockCmds, mockAcq, mockRel, mockFences);
@@ -7144,6 +7252,64 @@ static void TestPhase4CadenceAndSurfaceFlingerPacingStabilization()
         // Must NOT sleep on a late frame
         TEST_CHECK(s_SleepCalls == callsBefore);
         TEST_CHECK(s_TotalSleptNs == sleptBefore);
+
+        // A late frame rebases the schedule. A small overshoot on the next
+        // deadline must not permanently shift all following presentations.
+        s_MockTimeNs += 16666666ull + 500000ull;
+        TEST_CHECK(sync.beginFrame(&imgIdx) && sync.endFrame(0));
+        s_MockTimeNs += 8000000ull;
+        TEST_CHECK(sync.beginFrame(&imgIdx) && sync.endFrame(0));
+        TEST_CHECK(s_TotalSleptNs - sleptBefore == 16666666ull - 8500000ull);
+        cfg.targetFps = 120;
+        sync.setPacingConfig(cfg);
+        TEST_CHECK(sync.pacingStats().totalPresentedFrames == 0);
+        TEST_CHECK(sync.beginFrame(&imgIdx) && sync.endFrame(0));
+        TEST_CHECK(sync.beginFrame(&imgIdx) && sync.endFrame(0));
+        TEST_CHECK(s_TotalSleptNs - sleptBefore == 16666666ull - 8500000ull + 8333333ull);
+
+        // Small early wakeup (0.5 ms < period/4) must preserve the phase grid instead
+        // of drifting backward; the following frame recovers the 0.5 ms.
+        static uint64_t s_EarlyOffsetNs = 0;
+        s_EarlyOffsetNs = 500000ull;
+        fn.sleepNs = [](uint64_t ns) {
+            s_SleepCalls++;
+            s_TotalSleptNs += ns;
+            s_MockTimeNs += (ns > s_EarlyOffsetNs) ? (ns - s_EarlyOffsetNs) : 0ull;
+        };
+        sync.setVulkanFunctions(fn);
+        uint64_t sleptBeforeEarly = s_TotalSleptNs;
+        TEST_CHECK(sync.beginFrame(&imgIdx) && sync.endFrame(0));
+        TEST_CHECK(s_TotalSleptNs - sleptBeforeEarly == 8333333ull);
+        s_EarlyOffsetNs = 0;
+        s_MockTimeNs += 4000000ull;
+        TEST_CHECK(sync.beginFrame(&imgIdx) && sync.endFrame(0));
+        TEST_CHECK(s_TotalSleptNs - sleptBeforeEarly == 8333333ull + (8333333ull - 3500000ull));
+
+        // Large early jump (> period/4) rebases cleanly instead of stalling longer than one period.
+        s_EarlyOffsetNs = 3000000ull;
+        uint64_t sleptBeforeJump = s_TotalSleptNs;
+        TEST_CHECK(sync.beginFrame(&imgIdx) && sync.endFrame(0));
+        TEST_CHECK(s_TotalSleptNs - sleptBeforeJump == 8333333ull);
+        s_EarlyOffsetNs = 0;
+        TEST_CHECK(sync.beginFrame(&imgIdx) && sync.endFrame(0));
+        TEST_CHECK(s_TotalSleptNs - sleptBeforeJump == 8333333ull * 2);
+
+        // Ring-buffer wraparound (> 256 frames) produces accurate mean and jitter stats.
+        fn.sleepNs = [](uint64_t ns) {
+            s_SleepCalls++;
+            s_TotalSleptNs += ns;
+            s_MockTimeNs += ns;
+        };
+        sync.setVulkanFunctions(fn);
+        sync.resetPacingStats();
+        for (int i = 0; i < 270; ++i) {
+            if (i > 0) s_MockTimeNs += 8333333ull;
+            TEST_CHECK(sync.beginFrame(&imgIdx) && sync.endFrame(0));
+        }
+        const auto& wrapStats = sync.pacingStats();
+        TEST_CHECK(wrapStats.totalPresentedFrames == 270);
+        TEST_CHECK(std::fabs(wrapStats.meanIntervalMs - 8.333333) < 0.01);
+        TEST_CHECK(wrapStats.maxJitterMs < 0.01);
     }
 
     // 4. Invariant: HyperOS SurfaceFlinger Preemption Jitter Invariant (P99 < 2.0 ms)
@@ -7155,7 +7321,7 @@ static void TestPhase4CadenceAndSurfaceFlingerPacingStabilization()
         std::vector<VkImage> mockImages = { (VkImage)0x101, (VkImage)0x102 };
         VkCommandBuffer mockCmds[2] = { (VkCommandBuffer)0x201, (VkCommandBuffer)0x202 };
         VkSemaphore mockAcq[2] = { (VkSemaphore)0x301, (VkSemaphore)0x302 };
-        VkSemaphore mockRel[2] = { (VkSemaphore)0x401, (VkSemaphore)0x402 };
+        std::vector<VkSemaphore> mockRel = { (VkSemaphore)0x401, (VkSemaphore)0x402 };
         VkFence mockFences[2] = { (VkFence)0x501, (VkFence)0x502 };
 
         sync.init(mockDevice, mockQueue, mockSwapchain, mockImages, mockCmds, mockAcq, mockRel, mockFences);
@@ -7221,7 +7387,7 @@ static void TestPhase4CadenceAndSurfaceFlingerPacingStabilization()
         std::vector<VkImage> mockImages = { (VkImage)0x101, (VkImage)0x102 };
         VkCommandBuffer mockCmds[2] = { (VkCommandBuffer)0x201, (VkCommandBuffer)0x202 };
         VkSemaphore mockAcq[2] = { (VkSemaphore)0x301, (VkSemaphore)0x302 };
-        VkSemaphore mockRel[2] = { (VkSemaphore)0x401, (VkSemaphore)0x402 };
+        std::vector<VkSemaphore> mockRel = { (VkSemaphore)0x401, (VkSemaphore)0x402 };
         VkFence mockFences[2] = { (VkFence)0x501, (VkFence)0x502 };
 
         sync.init(mockDevice, mockQueue, mockSwapchain, mockImages, mockCmds, mockAcq, mockRel, mockFences);
@@ -7339,25 +7505,46 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(ffxmOpticalflowContextDispatch(&ctx, &dispDesc) == FFXM_ERROR_INVALID_ARGUMENT); // Missing opticalFlowVector
         dispDesc.opticalFlowVector.resource = &s_OfVectorDummy;
 
+        // Invalid external opticalFlowSCD must be rejected without mutating firstExecution/frameIndex.
+        static int s_ScdDummy = 3;
+        auto badScd = dispDesc;
+        badScd.opticalFlowSCD.resource = &s_ScdDummy;
+        badScd.opticalFlowSCD.description.format = FFXM_SURFACE_FORMAT_R16G16_FLOAT;
+        TEST_CHECK(ffxmOpticalflowContextDispatch(&ctx, &badScd) == FFXM_ERROR_INVALID_ARGUMENT);
+        badScd.opticalFlowSCD.description.format = FFXM_SURFACE_FORMAT_R32_UINT;
+        badScd.opticalFlowSCD.description.width = 2;
+        badScd.opticalFlowSCD.description.height = 2;
+        TEST_CHECK(ffxmOpticalflowContextDispatch(&ctx, &badScd) == FFXM_ERROR_INVALID_ARGUMENT);
+        badScd.opticalFlowSCD.description.width = 1;
+        badScd.opticalFlowSCD.description.height = 1;
+        badScd.opticalFlowSCD.description.usage = FFXM_RESOURCE_USAGE_READ_ONLY;
+        TEST_CHECK(ffxmOpticalflowContextDispatch(&ctx, &badScd) == FFXM_ERROR_INVALID_ARGUMENT);
+        TEST_CHECK(priv->frameIndex == 0);
+        TEST_CHECK(priv->firstExecution == true);
+
         ResetDispatchTrackers();
         TEST_CHECK(ffxmOpticalflowContextDispatch(&ctx, &dispDesc) == FFXM_OK);
         TEST_CHECK(priv->frameIndex == 1);
         TEST_CHECK(priv->firstExecution == false);
-        TEST_CHECK(s_ScheduledGpuJobs.size() == 2);
+        TEST_CHECK(s_ScheduledGpuJobs.size() == 3);
+        TEST_CHECK(s_ScheduledGpuJobs[0].jobType == FFXM_GPU_JOB_CLEAR_FLOAT);
+        TEST_CHECK(s_ScheduledGpuJobs[0].clearJobDescriptor.target.internalIndex == priv->sceneChangeHist.internalIndex);
+        TEST_CHECK(s_ScheduledGpuJobs[0].clearJobDescriptor.color[0] == 0.0f);
+        TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.uavTextures[4].internalIndex == priv->sceneChangeHist.internalIndex);
         // Prepare Pass (quarter-res 4-level pyramid)
         const uint32_t quarterW = (1920 + 3) / 4;
         const uint32_t quarterH = (1080 + 3) / 4;
-        TEST_CHECK(s_ScheduledGpuJobs[0].jobType == FFXM_GPU_JOB_COMPUTE);
-        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.pipeline.pipeline != nullptr);
-        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
-        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
-        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[2] == 1);
-        // Search Pass (quarter-res coarse-to-fine search)
         TEST_CHECK(s_ScheduledGpuJobs[1].jobType == FFXM_GPU_JOB_COMPUTE);
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.pipeline.pipeline != nullptr);
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[2] == 1);
+        // Search Pass (quarter-res coarse-to-fine search)
+        TEST_CHECK(s_ScheduledGpuJobs[2].jobType == FFXM_GPU_JOB_COMPUTE);
+        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.pipeline.pipeline != nullptr);
+        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[2] == 1);
         TEST_CHECK(s_ExecuteGpuJobsCallCount == 1);
         TEST_CHECK(s_UnregisterResourcesCallCount == 1);
 
@@ -7392,19 +7579,29 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(ffxmFrameInterpolationContextCreate(&ctx, &desc) == FFXM_ERROR_UNSUPPORTED_DEVICE);
         s_Fp16SupportMock = true;
 
-        // Transactional rollback on second resource failure
+        // Only the history is owned by the context. The caller supplies the output.
         ResetMockState();
-        s_FailAtResourceIndex = 1; // 0 is historyColor, 1 is interpolatedStaging
+        s_FailAtResourceIndex = 0;
         TEST_CHECK(ffxmFrameInterpolationContextCreate(&ctx, &desc) == FFXM_ERROR_OUT_OF_MEMORY);
         TEST_CHECK(s_DestroyBackendContextCalled == true);
         s_FailAtResourceIndex = -1;
 
-        // Successful creation
         ResetMockState();
+        s_FailAtCreatePipelineIndex = 0;
+        TEST_CHECK(ffxmFrameInterpolationContextCreate(&ctx, &desc) == FFXM_ERROR_BACKEND_API_ERROR);
+        TEST_CHECK(s_DestroyBackendContextCalled);
+        TEST_CHECK(s_ResourceCreationCounts.size() == 2);
+        TEST_CHECK(s_ResourceCreationCounts == s_ResourceDestructionCounts);
+
+        ResetMockState();
+        desc.flags = FFXM_FRAMEINTERPOLATION_ENABLE_HDR | FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT;
+        TEST_CHECK(ffxmFrameInterpolationContextCreate(&ctx, &desc) == FFXM_ERROR_INVALID_ARGUMENT);
+        desc.flags = 0;
         TEST_CHECK(ffxmFrameInterpolationContextCreate(&ctx, &desc) == FFXM_OK);
         auto* priv = reinterpret_cast<FfxmFrameInterpolationContext_Private*>(&ctx);
-        TEST_CHECK(priv->historyColor.internalIndex != -1);
-        TEST_CHECK(priv->interpolatedStaging.internalIndex != -1);
+        TEST_CHECK(priv->historyColor[0].internalIndex != -1);
+        TEST_CHECK(priv->historyColor[1].internalIndex != -1);
+        TEST_CHECK(s_ResourceCreationCounts.size() == 2);
 
         // Dispatch validation with all shared resources
         static int s_Bb = 1, s_Io = 2, s_Of = 3, s_Dd = 4, s_Dmv = 5, s_Rnd = 6;
@@ -7425,26 +7622,40 @@ static void TestPhase5FrameGenerationArchitecture()
         fiDisp.reconstructedPrevNearestDepth.resource = &s_Rnd;
         fiDisp.interpolationTime = 0.5f;
 
+        // Mismatched dimensions / formats must fail without advancing firstExecution/frameIndex.
+        auto badFi = fiDisp;
+        badFi.currentBackBuffer.description.width = 1920;
+        badFi.currentBackBuffer.description.height = 1080;
+        TEST_CHECK(ffxmFrameInterpolationContextDispatch(&ctx, &badFi) == FFXM_ERROR_INVALID_ARGUMENT);
+        badFi = fiDisp;
+        badFi.currentInterpolatedOutput.description.format = FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM;
+        TEST_CHECK(ffxmFrameInterpolationContextDispatch(&ctx, &badFi) == FFXM_ERROR_INVALID_ARGUMENT);
+        badFi = fiDisp;
+        badFi.reconstructedPrevNearestDepth.description.format = FFXM_SURFACE_FORMAT_R32_FLOAT;
+        TEST_CHECK(ffxmFrameInterpolationContextDispatch(&ctx, &badFi) == FFXM_ERROR_INVALID_ARGUMENT);
+        TEST_CHECK(priv->frameIndex == 0);
+        TEST_CHECK(priv->firstExecution == true);
+
         ResetDispatchTrackers();
         TEST_CHECK(ffxmFrameInterpolationContextDispatch(&ctx, &fiDisp) == FFXM_OK);
         TEST_CHECK(priv->frameIndex == 1);
-        TEST_CHECK(s_ScheduledGpuJobs.size() == 2);
-        // Interpolate Pass
+        // Single fused interpolate + ping-pong history write (no full-screen copy job).
+        TEST_CHECK(s_ScheduledGpuJobs.size() == 1);
         TEST_CHECK(s_ScheduledGpuJobs[0].jobType == FFXM_GPU_JOB_COMPUTE);
         TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.pipeline.pipeline != nullptr);
         TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[0] == (3840 + 7) / 8);
         TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[1] == (2160 + 7) / 8);
-        // History Color Update Copy Pass
-        TEST_CHECK(s_ScheduledGpuJobs[1].jobType == FFXM_GPU_JOB_COPY);
+        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.uavTextures[1].internalIndex != -1);
         TEST_CHECK(s_ExecuteGpuJobsCallCount == 1);
         TEST_CHECK(s_UnregisterResourcesCallCount == 1);
 
         // Destruction
-        int historyIdx = priv->historyColor.internalIndex;
-        int stagingIdx = priv->interpolatedStaging.internalIndex;
+        int historyIdx0 = priv->historyColor[0].internalIndex;
+        int historyIdx1 = priv->historyColor[1].internalIndex;
         TEST_CHECK(ffxmFrameInterpolationContextDestroy(&ctx) == FFXM_OK);
-        TEST_CHECK(s_ResourceDestructionCounts[historyIdx] == 1);
-        TEST_CHECK(s_ResourceDestructionCounts[stagingIdx] == 1);
+        TEST_CHECK(s_ResourceDestructionCounts[historyIdx0] == 1);
+        TEST_CHECK(s_ResourceDestructionCounts[historyIdx1] == 1);
+        TEST_CHECK(s_ResourceCreationCounts == s_ResourceDestructionCounts);
         TEST_CHECK(s_DestroyBackendContextCalled == true);
     }
 
@@ -7457,7 +7668,7 @@ static void TestPhase5FrameGenerationArchitecture()
         std::vector<VkImage> mockImages = { (VkImage)0x101, (VkImage)0x102, (VkImage)0x103 };
         VkCommandBuffer mockCmds[2] = { (VkCommandBuffer)0x201, (VkCommandBuffer)0x202 };
         VkSemaphore mockAcq[2] = { (VkSemaphore)0x301, (VkSemaphore)0x302 };
-        VkSemaphore mockRel[2] = { (VkSemaphore)0x401, (VkSemaphore)0x402 };
+        std::vector<VkSemaphore> mockRel = { (VkSemaphore)0x401, (VkSemaphore)0x402, (VkSemaphore)0x403 };
         VkFence mockFences[2] = { (VkFence)0x501, (VkFence)0x502 };
 
         sync.init(mockDevice, mockQueue, mockSwapchain, mockImages, mockCmds, mockAcq, mockRel, mockFences);
@@ -7578,7 +7789,7 @@ static void TestPhase5FrameGenerationArchitecture()
         std::vector<VkImage> mockImages = { (VkImage)0x101, (VkImage)0x102 };
         VkCommandBuffer mockCmds[2] = { (VkCommandBuffer)0x201, (VkCommandBuffer)0x202 };
         VkSemaphore mockAcq[2] = { (VkSemaphore)0x301, (VkSemaphore)0x302 };
-        VkSemaphore mockRel[2] = { (VkSemaphore)0x401, (VkSemaphore)0x402 };
+        std::vector<VkSemaphore> mockRel = { (VkSemaphore)0x401, (VkSemaphore)0x402 };
         VkFence mockFences[2] = { (VkFence)0x501, (VkFence)0x502 };
 
         sync.init(mockDevice, mockQueue, mockSwapchain, mockImages, mockCmds, mockAcq, mockRel, mockFences);
@@ -7768,6 +7979,229 @@ static void TestFsr3QualityModePresets()
     std::cout << "PASS: FSR 3.1.4 Quality/Balanced/Performance/Ultra Performance preset wiring & invariants verified." << std::endl;
 }
 
+static void TestVulkanBackendHardening()
+{
+    std::cout << "--- Test: Vulkan Backend Hardening (PipelineCache, ViewCache, Multi-Device) ---" << std::endl;
+
+    // 1. Multi-device isolation: distinct VkDevice handles keep separate VkDeviceContext entries
+    arm::VkDeviceContext ctxA = {};
+    ctxA.vkDevice = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x1001));
+    ctxA.vkPhysicalDevice = reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(0x2001));
+    ctxA.pipelineCache = reinterpret_cast<VkPipelineCache>(static_cast<uintptr_t>(0x3001));
+
+    arm::VkDeviceContext ctxB = {};
+    ctxB.vkDevice = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x1002));
+    ctxB.vkPhysicalDevice = reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(0x2002));
+    ctxB.pipelineCache = reinterpret_cast<VkPipelineCache>(static_cast<uintptr_t>(0x3002));
+
+    FfxmDevice devA = arm::ffxmGetDeviceVK(&ctxA);
+    FfxmDevice devB = arm::ffxmGetDeviceVK(&ctxB);
+    TEST_CHECK(devA != devB);
+    TEST_CHECK(reinterpret_cast<arm::VkDeviceContext*>(devA)->vkDevice == ctxA.vkDevice);
+    TEST_CHECK(reinterpret_cast<arm::VkDeviceContext*>(devB)->vkDevice == ctxB.vkDevice);
+    TEST_CHECK(reinterpret_cast<arm::VkDeviceContext*>(devA)->pipelineCache == ctxA.pipelineCache);
+    TEST_CHECK(reinterpret_cast<arm::VkDeviceContext*>(devB)->pipelineCache == ctxB.pipelineCache);
+
+    // 2. Pipeline cache getter/setter + dynamic image view caching & invalidation
+    arm::ffxmTestResetBackendRefCountVK();
+    const size_t scratchSize = arm::ffxmGetScratchMemorySizeVK(VK_NULL_HANDLE, 1);
+    TEST_CHECK(scratchSize > 0);
+    std::vector<uint8_t> scratchBuffer(scratchSize);
+    FfxmInterface backend = {};
+    FfxmUInt32 ecId = 0;
+    TEST_CHECK(arm::ffxmTestSetupBackendContextVK(&backend, scratchBuffer.data(), scratchBuffer.size(), 1, &ecId) == FFXM_OK);
+
+    VkPipelineCache dummyCache = reinterpret_cast<VkPipelineCache>(static_cast<uintptr_t>(0xCAFE));
+    TEST_CHECK(arm::ffxmGetPipelineCacheVK(&backend) == VK_NULL_HANDLE);
+    TEST_CHECK(arm::ffxmSetPipelineCacheVK(&backend, dummyCache) == FFXM_OK);
+    TEST_CHECK(arm::ffxmGetPipelineCacheVK(&backend) == dummyCache);
+
+    s_MockCreateViewCount = 0;
+    s_MockDestroyViewCount = 0;
+    s_FailOnCreateViewCount = 0;
+    arm::ffxmTestSetImageViewHooksVK(MockVkCreateImageView, MockVkDestroyImageView);
+
+    FfxmResource res = {};
+    res.resource = reinterpret_cast<void*>(static_cast<uintptr_t>(0xD001));
+    res.description.type = FFXM_RESOURCE_TYPE_TEXTURE2D;
+    res.description.format = FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+    res.description.width = 640;
+    res.description.height = 360;
+    res.description.mipCount = 1;
+    res.description.usage = FFXM_RESOURCE_USAGE_UAV; // 1 SRV + 1 UAV = 2 views
+
+    VkCommandBuffer dummyCmd = reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(0x777));
+    FfxmCommandList cmdList = arm::ffxmGetCommandListVK(dummyCmd);
+    FfxmResourceInternal outRes = {};
+
+    // Frame 1: 1-mip UAV shares the identical SRV & UAV mip-0 VkImageView via the cache (1 unique view created)
+    TEST_CHECK(backend.fpRegisterResource(&backend, &res, ecId, &outRes) == FFXM_OK);
+    TEST_CHECK(s_MockCreateViewCount == 1);
+    TEST_CHECK(arm::ffxmTestGetImageViewCacheSizeVK(&backend) == 1);
+    arm::ffxmSetTestJobExecutionHookVK([](FfxmUInt32, const FfxmGpuJobDescription*) -> FfxmErrorCode { return FFXM_OK; });
+    FfxmGpuJobDescription dummyJob = {};
+    dummyJob.jobType = FFXM_GPU_JOB_CLEAR_FLOAT;
+    dummyJob.clearJobDescriptor.target = outRes;
+    TEST_CHECK(backend.fpScheduleGpuJob(&backend, &dummyJob) == FFXM_OK);
+    TEST_CHECK(backend.fpExecuteGpuJobs(&backend, cmdList) == FFXM_OK);
+    TEST_CHECK(backend.fpUnregisterResources(&backend, cmdList, ecId) == FFXM_OK);
+    TEST_CHECK(s_MockDestroyViewCount == 0);
+
+    // Frame 2: cache hit creates 0 new views!
+    s_MockCreateViewCount = 0;
+    TEST_CHECK(backend.fpRegisterResource(&backend, &res, ecId, &outRes) == FFXM_OK);
+    TEST_CHECK(s_MockCreateViewCount == 0);
+    TEST_CHECK(backend.fpScheduleGpuJob(&backend, &dummyJob) == FFXM_OK);
+    TEST_CHECK(backend.fpExecuteGpuJobs(&backend, cmdList) == FFXM_OK);
+    TEST_CHECK(backend.fpUnregisterResources(&backend, cmdList, ecId) == FFXM_OK);
+
+    // Explicit invalidation destroys the cached view cleanly
+    arm::ffxmInvalidateImageViewCacheVK(&backend, reinterpret_cast<VkImage>(res.resource));
+    TEST_CHECK(s_MockDestroyViewCount == 1);
+    TEST_CHECK(arm::ffxmTestGetImageViewCacheSizeVK(&backend) == 0);
+
+    // Verify aliasing stats query works cleanly (no heaps allocated in stub test)
+    FfxmUInt32 heapCount = 99, rangeCount = 99;
+    FfxmUInt64 totalBytes = 99, freeBytes = 99;
+    arm::ffxmTestGetAliasingStatsVK(&backend, &heapCount, &rangeCount, &totalBytes, &freeBytes);
+    TEST_CHECK(heapCount == 0 && rangeCount == 0 && totalBytes == 0 && freeBytes == 0);
+
+    arm::ffxmTestSetImageViewHooksVK(nullptr, nullptr);
+    arm::ffxmSetTestJobExecutionHookVK(nullptr);
+    arm::ffxmTestResetBackendRefCountVK();
+
+    std::cout << "PASS: Vulkan backend hardening (PipelineCache, ViewCache, Multi-Device) verified." << std::endl;
+}
+
+static void TestFramePacerDecoupledPresentation()
+{
+    std::cout << "--- Test: Area 3 Library FfxmFramePacer (Display Timing, Choreographer, Decoupled Thread) ---" << std::endl;
+
+    // 1. Parameter validation
+    arm::FfxmFramePacer* badPacer = nullptr;
+    arm::FfxmFramePacerDescription emptyDesc = {};
+    TEST_CHECK(arm::ffxmFramePacerCreate(nullptr, &badPacer) == FFXM_ERROR_INVALID_POINTER);
+    TEST_CHECK(arm::ffxmFramePacerCreate(&emptyDesc, nullptr) == FFXM_ERROR_INVALID_POINTER);
+    TEST_CHECK(arm::ffxmFramePacerCreate(&emptyDesc, &badPacer) == FFXM_ERROR_INVALID_POINTER);
+    TEST_CHECK(arm::ffxmFramePacerSubmit(nullptr, nullptr) == FFXM_ERROR_INVALID_POINTER);
+    TEST_CHECK(arm::ffxmFramePacerFlush(nullptr) == FFXM_ERROR_INVALID_POINTER);
+    TEST_CHECK(arm::ffxmFramePacerDestroy(nullptr) == FFXM_OK);
+
+    // 2. DISPLAY_TIMING + decoupled thread: FIFO order, 2:1 slots, drift correction
+    struct MockPacerState {
+        std::mutex mtx;
+        uint64_t fakeClockNs = 1000000000ull; // 1.0 s
+        uint64_t refreshNs   = 8333333ull;    // 120 Hz
+        uint64_t lastActualPresentNs = 0;
+        uint32_t vsyncWaits = 0;
+        std::vector<uint64_t> desiredTimes;
+        std::vector<bool> interpFlags;
+        std::vector<uint64_t> frameIds;
+    } state;
+
+    arm::FfxmFramePacerDescription desc = {};
+    desc.mode = arm::FFXM_FRAME_PACING_MODE_DISPLAY_TIMING;
+    desc.targetDisplayFps = 120;
+    desc.maxQueueDepth = 4;
+    desc.decoupledThread = true;
+    desc.dropWhenFull = false;
+    desc.callbacks.callbackUserData = &state;
+    desc.callbacks.getMonotonicTimeNs = [](void* ud) -> uint64_t {
+        auto* s = static_cast<MockPacerState*>(ud);
+        std::lock_guard<std::mutex> lock(s->mtx);
+        return s->fakeClockNs;
+    };
+    desc.callbacks.getRefreshPeriodNs = [](void* ud) -> uint64_t {
+        return static_cast<MockPacerState*>(ud)->refreshNs;
+    };
+    desc.callbacks.getLastPresentTimestampNs = [](void* ud) -> uint64_t {
+        auto* s = static_cast<MockPacerState*>(ud);
+        std::lock_guard<std::mutex> lock(s->mtx);
+        return s->lastActualPresentNs;
+    };
+    desc.callbacks.presentFrame = [](const arm::FfxmFramePacerItem* item, uint64_t desiredNs, void* ud) -> FfxmErrorCode {
+        auto* s = static_cast<MockPacerState*>(ud);
+        std::lock_guard<std::mutex> lock(s->mtx);
+        s->desiredTimes.push_back(desiredNs);
+        s->interpFlags.push_back(item->isInterpolated);
+        s->frameIds.push_back(item->frameId);
+        // Simulate actual display present completing on the desired slot
+        s->lastActualPresentNs = desiredNs;
+        s->fakeClockNs = desiredNs + 100000ull; // +0.1 ms
+        return FFXM_OK;
+    };
+
+    arm::FfxmFramePacer* pacer = nullptr;
+    TEST_CHECK(arm::ffxmFramePacerCreate(&desc, &pacer) == FFXM_OK);
+    TEST_CHECK(pacer != nullptr);
+
+    // Submit 2 source frames in 2:1 cadence (interp + real each)
+    for (uint64_t f = 1; f <= 2; ++f) {
+        arm::FfxmFramePacerItem interp = { f, true, nullptr };
+        arm::FfxmFramePacerItem real   = { f, false, nullptr };
+        TEST_CHECK(arm::ffxmFramePacerSubmit(pacer, &interp) == FFXM_OK);
+        TEST_CHECK(arm::ffxmFramePacerSubmit(pacer, &real) == FFXM_OK);
+    }
+    TEST_CHECK(arm::ffxmFramePacerFlush(pacer) == FFXM_OK);
+
+    arm::FfxmFramePacerStats stats = {};
+    TEST_CHECK(arm::ffxmFramePacerGetStats(pacer, &stats) == FFXM_OK);
+    TEST_CHECK(stats.submittedInterpolated == 2);
+    TEST_CHECK(stats.submittedReal == 2);
+    TEST_CHECK(stats.presentedInterpolated == 2);
+    TEST_CHECK(stats.presentedReal == 2);
+    TEST_CHECK(stats.droppedFrames == 0);
+    TEST_CHECK(stats.pendingQueueDepth == 0);
+    TEST_CHECK(state.frameIds.size() == 4);
+    TEST_CHECK(state.interpFlags[0] == true && state.interpFlags[1] == false &&
+               state.interpFlags[2] == true && state.interpFlags[3] == false);
+    for (size_t i = 1; i < state.desiredTimes.size(); ++i) {
+        TEST_CHECK(state.desiredTimes[i] == state.desiredTimes[i - 1] + state.refreshNs);
+    }
+    TEST_CHECK(arm::ffxmFramePacerDestroy(pacer) == FFXM_OK);
+
+    // 3. CHOREOGRAPHER mode calls waitForVsync callback
+    state.vsyncWaits = 0;
+    desc.mode = arm::FFXM_FRAME_PACING_MODE_CHOREOGRAPHER;
+    desc.decoupledThread = false;
+    desc.callbacks.waitForVsync = [](uint64_t, void* ud) {
+        auto* s = static_cast<MockPacerState*>(ud);
+        std::lock_guard<std::mutex> lock(s->mtx);
+        s->vsyncWaits++;
+    };
+    pacer = nullptr;
+    TEST_CHECK(arm::ffxmFramePacerCreate(&desc, &pacer) == FFXM_OK);
+    arm::FfxmFramePacerItem item = { 10, true, nullptr };
+    TEST_CHECK(arm::ffxmFramePacerSubmit(pacer, &item) == FFXM_OK);
+    TEST_CHECK(state.vsyncWaits == 1);
+    TEST_CHECK(arm::ffxmFramePacerDestroy(pacer) == FFXM_OK);
+
+    // 4. Backpressure / dropWhenFull invariant (submitted == presented + dropped)
+    desc.mode = arm::FFXM_FRAME_PACING_MODE_MONOTONIC;
+    desc.decoupledThread = true;
+    desc.dropWhenFull = true;
+    desc.maxQueueDepth = 1;
+    desc.callbacks.waitForVsync = nullptr;
+    desc.callbacks.presentFrame = [](const arm::FfxmFramePacerItem*, uint64_t, void*) -> FfxmErrorCode {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        return FFXM_OK;
+    };
+    pacer = nullptr;
+    TEST_CHECK(arm::ffxmFramePacerCreate(&desc, &pacer) == FFXM_OK);
+    for (uint64_t i = 0; i < 6; ++i) {
+        arm::FfxmFramePacerItem it = { i, (i % 2) == 0, nullptr };
+        TEST_CHECK(arm::ffxmFramePacerSubmit(pacer, &it) == FFXM_OK);
+    }
+    TEST_CHECK(arm::ffxmFramePacerFlush(pacer) == FFXM_OK);
+    TEST_CHECK(arm::ffxmFramePacerGetStats(pacer, &stats) == FFXM_OK);
+    TEST_CHECK((stats.submittedReal + stats.submittedInterpolated) == 6);
+    TEST_CHECK((stats.presentedReal + stats.presentedInterpolated + stats.droppedFrames) == 6);
+    TEST_CHECK(stats.droppedFrames > 0);
+    TEST_CHECK(arm::ffxmFramePacerDestroy(pacer) == FFXM_OK);
+
+    std::cout << "PASS: Area 3 FfxmFramePacer (Display Timing, Choreographer, Decoupled Thread) verified." << std::endl;
+}
+
 int main()
 {
     std::cout << "============================================================" << std::endl;
@@ -7777,6 +8211,7 @@ int main()
     TestNDEBUGAssertionActive();
     TestContextSizeAndAlignment();
     TestSuccessfulContextCreation();
+    TestPyramidSelection();
     TestUnsupportedFP16Hardware();
     TestBackendContextCreationFailure();
     TestResourceAllocationFailureAtEachStage();
@@ -7815,6 +8250,8 @@ int main()
     TestPhase4CadenceAndSurfaceFlingerPacingStabilization();
     TestPhase5FrameGenerationArchitecture();
     TestFsr3QualityModePresets();
+    TestVulkanBackendHardening();
+    TestFramePacerDecoupledPresentation();
 
     std::cout << "============================================================" << std::endl;
     std::cout << "Summary: " << g_TestPasses << " checks PASSED, " << g_TestFailures << " FAILED." << std::endl;

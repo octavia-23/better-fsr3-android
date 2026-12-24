@@ -21,3 +21,7 @@ local.properties
 *.lib
 *.exp
 *.def
+*.obj
+*.spv
+__pycache__/
+*.pyc
