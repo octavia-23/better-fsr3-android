@@ -228,12 +228,13 @@ bool Fsr3Upscaler::init(VkContext& ctx, VkExtent2D renderExtent, VkExtent2D disp
 
     // 3. FSR3 context.
     FfxmFsr3UpscalerContextDescription contextDesc = {};
-    contextDesc.flags            = initializationFlags();
+    contextDesc.flags            = initializationFlags() | FFXM_FSR3UPSCALER_ENABLE_SPD_QUADS;
 #if defined(__ANDROID__)
+    // Auto-enabled when compute subgroup quads are supported (safe shared-memory fallback otherwise).
+    // Allow explicit opt-out via debug.fsr3.spd_quads=0 for A/B benchmarking.
     char useQuads[PROP_VALUE_MAX] = {};
-    __system_property_get("debug.fsr3.spd_quads", useQuads);
-    if (std::strcmp(useQuads, "1") == 0)
-        contextDesc.flags |= FFXM_FSR3UPSCALER_ENABLE_SPD_QUADS;
+    if (__system_property_get("debug.fsr3.spd_quads", useQuads) > 0 && std::strcmp(useQuads, "0") == 0)
+        contextDesc.flags &= ~FFXM_FSR3UPSCALER_ENABLE_SPD_QUADS;
 #endif
     contextDesc.maxRenderSize    = {renderExtent.width, renderExtent.height};
     contextDesc.maxUpscaleSize   = {displayExtent.width, displayExtent.height};

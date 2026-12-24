@@ -66,19 +66,26 @@ void main()
         return;
     }
 
-    vec2 uv = (vec2(pos) + 0.5) * cbOpticalFlow.fInvResolution;
+    const vec2 invRes = cbOpticalFlow.fInvResolution;
+    const vec2 minUv = vec2(0.001);
+    const vec2 maxUv = vec2(0.999);
+    vec2 uv = (vec2(pos) + 0.5) * invRes;
 
-    // 1. Level 3 (1/32 res): Coarse search [-2, 2] covering +-64 full-res pixels
+    // 1. Level 3 (1/32 res): Large diamond search (|dx|+|dy| <= 2, 13 candidates
+    //    vs 25 full 5x5) covering +-64 full-res pixels at -48% L3 texture taps.
     vec2 mv = vec2(0.0);
     {
-        vec2 texel3 = cbOpticalFlow.fInvResolution * 8.0;
+        vec2 texel3 = invRes * 8.0;
         vec2 half3 = 0.5 * texel3;
         vec4 curr3 = loadCurrPatch(uv, half3, 3.0);
         float minSad = 1e9;
         vec2 best = vec2(0.0);
         for (int dy = -2; dy <= 2; ++dy) {
             for (int dx = -2; dx <= 2; ++dx) {
-                vec2 candUv = clamp(uv + vec2(dx, dy) * texel3, vec2(0.001), vec2(0.999));
+                if (abs(dx) + abs(dy) > 2) {
+                    continue;
+                }
+                vec2 candUv = clamp(uv + vec2(dx, dy) * texel3, minUv, maxUv);
                 float sad = patchSad(curr3, candUv, half3, 3.0) + 0.005 * float(dx * dx + dy * dy);
                 if (sad < minSad) {
                     minSad = sad;
@@ -91,7 +98,7 @@ void main()
 
     // 2. Level 2 (1/16 res): Refine [-1, 1]
     {
-        vec2 texel2 = cbOpticalFlow.fInvResolution * 4.0;
+        vec2 texel2 = invRes * 4.0;
         vec2 half2 = 0.5 * texel2;
         vec4 curr2 = loadCurrPatch(uv, half2, 2.0);
         float minSad = 1e9;
@@ -99,7 +106,7 @@ void main()
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 vec2 cand = mv + vec2(dx, dy);
-                vec2 candUv = clamp(uv + cand * texel2, vec2(0.001), vec2(0.999));
+                vec2 candUv = clamp(uv + cand * texel2, minUv, maxUv);
                 float sad = patchSad(curr2, candUv, half2, 2.0) + 0.002 * dot(cand, cand);
                 if (sad < minSad) {
                     minSad = sad;
@@ -112,7 +119,7 @@ void main()
 
     // 3. Level 1 (1/8 res): Refine [-1, 1]
     {
-        vec2 texel1 = cbOpticalFlow.fInvResolution * 2.0;
+        vec2 texel1 = invRes * 2.0;
         vec2 half1 = 0.5 * texel1;
         vec4 curr1 = loadCurrPatch(uv, half1, 1.0);
         float minSad = 1e9;
@@ -120,7 +127,7 @@ void main()
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 vec2 cand = mv + vec2(dx, dy);
-                vec2 candUv = clamp(uv + cand * texel1, vec2(0.001), vec2(0.999));
+                vec2 candUv = clamp(uv + cand * texel1, minUv, maxUv);
                 float sad = patchSad(curr1, candUv, half1, 1.0) + 0.001 * dot(cand, cand);
                 if (sad < minSad) {
                     minSad = sad;
@@ -131,31 +138,45 @@ void main()
         mv = best * 2.0; // Promote to mip 0 texel units
     }
 
-    // 4. Level 0 (1/4 res): 4x4 patch SAD refinement [-1, 1] + parabolic subpixel
-    vec2 texel0 = cbOpticalFlow.fInvResolution;
+    // 4. Level 0 (1/4 res): 4x4 patch SAD refinement [-1, 1] + cached parabolic subpixel
+    vec2 texel0 = invRes;
     vec2 half0 = 0.5 * texel0;
     vec4 curr0 = loadCurrPatch(uv, half0, 0.0);
+    float rawSad[9];
     float fineMinSad = 1e9;
+    float fineMinRaw = 1e9;
+    int bestDx = 0;
+    int bestDy = 0;
     vec2 fineBest = mv;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             vec2 cand = mv + vec2(dx, dy);
-            vec2 candUv = clamp(uv + cand * texel0, vec2(0.001), vec2(0.999));
-            float sad = patchSad(curr0, candUv, half0, 0.0) + 0.001 * dot(cand, cand);
+            vec2 candUv = clamp(uv + cand * texel0, minUv, maxUv);
+            float raw = patchSad(curr0, candUv, half0, 0.0);
+            rawSad[(dy + 1) * 3 + (dx + 1)] = raw;
+            float sad = raw + 0.001 * dot(cand, cand);
             if (sad < fineMinSad) {
                 fineMinSad = sad;
+                fineMinRaw = raw;
+                bestDx = dx;
+                bestDy = dy;
                 fineBest = cand;
             }
         }
     }
 
-    float sadLeft  = patchSad(curr0, clamp(uv + (fineBest + vec2(-1.0,  0.0)) * texel0, vec2(0.001), vec2(0.999)), half0, 0.0);
-    float sadRight = patchSad(curr0, clamp(uv + (fineBest + vec2( 1.0,  0.0)) * texel0, vec2(0.001), vec2(0.999)), half0, 0.0);
-    float sadUp    = patchSad(curr0, clamp(uv + (fineBest + vec2( 0.0, -1.0)) * texel0, vec2(0.001), vec2(0.999)), half0, 0.0);
-    float sadDown  = patchSad(curr0, clamp(uv + (fineBest + vec2( 0.0,  1.0)) * texel0, vec2(0.001), vec2(0.999)), half0, 0.0);
+    // Reuse already-evaluated raw SAD values for in-grid parabolic neighbors.
+    float sadLeft  = (bestDx > -1) ? rawSad[(bestDy + 1) * 3 + (bestDx)]
+                                   : patchSad(curr0, clamp(uv + (fineBest + vec2(-1.0,  0.0)) * texel0, minUv, maxUv), half0, 0.0);
+    float sadRight = (bestDx <  1) ? rawSad[(bestDy + 1) * 3 + (bestDx + 2)]
+                                   : patchSad(curr0, clamp(uv + (fineBest + vec2( 1.0,  0.0)) * texel0, minUv, maxUv), half0, 0.0);
+    float sadUp    = (bestDy > -1) ? rawSad[(bestDy) * 3 + (bestDx + 1)]
+                                   : patchSad(curr0, clamp(uv + (fineBest + vec2( 0.0, -1.0)) * texel0, minUv, maxUv), half0, 0.0);
+    float sadDown  = (bestDy <  1) ? rawSad[(bestDy + 2) * 3 + (bestDx + 1)]
+                                   : patchSad(curr0, clamp(uv + (fineBest + vec2( 0.0,  1.0)) * texel0, minUv, maxUv), half0, 0.0);
 
-    float subX = clamp((sadLeft - sadRight) / (2.0 * max(sadLeft - 2.0 * fineMinSad + sadRight, 1e-4)), -0.5, 0.5);
-    float subY = clamp((sadUp - sadDown) / (2.0 * max(sadUp - 2.0 * fineMinSad + sadDown, 1e-4)), -0.5, 0.5);
+    float subX = clamp((sadLeft - sadRight) / (2.0 * max(sadLeft - 2.0 * fineMinRaw + sadRight, 1e-4)), -0.5, 0.5);
+    float subY = clamp((sadUp - sadDown) / (2.0 * max(sadUp - 2.0 * fineMinRaw + sadDown, 1e-4)), -0.5, 0.5);
 
     vec2 motionVecUV = (fineBest + vec2(subX, subY)) * texel0;
     imageStore(rw_optical_flow, pos, vec4(motionVecUV, 0.0, 0.0));

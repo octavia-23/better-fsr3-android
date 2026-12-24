@@ -93,11 +93,17 @@ void main()
 
     // 3. Bidirectional temporal coordinates at interpolationTime (typically 0.5)
     float t = clamp(cbFrameInterpolation.fInterpolationTime, 0.0, 1.0);
-    vec2 uvCurr = clamp(uv - (1.0 - t) * mv, vec2(0.001), vec2(0.999));
-    vec2 uvPrev = clamp(uv + t * mv,         vec2(0.001), vec2(0.999));
+    const vec2 minUv = vec2(0.001);
+    const vec2 maxUv = vec2(0.999);
+    const bool isStatic = dot(mv, mv) < 1e-10;
+    vec2 uvCurr = isStatic ? uv : clamp(uv - (1.0 - t) * mv, minUv, maxUv);
+    vec2 uvPrev = isStatic ? uv : clamp(uv + t * mv,         minUv, maxUv);
 
-    // 4. Sample bidirectional colors (history always holds HUD-less scene color)
-    vec4 colorCurr = textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uvCurr, 0.0);
+    // 4. Sample bidirectional colors (history always holds HUD-less scene color).
+    //    Skip the redundant current-frame texture fetch on static pixels where uvCurr == uv.
+    vec4 colorCurr = isStatic
+        ? currScene
+        : textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uvCurr, 0.0);
     vec4 colorPrev = textureLod(sampler2D(r_history_color, s_LinearClamp), uvPrev, 0.0);
 
     // 5. Depth-linear disocclusion testing + soft neighborhood inpainting.
