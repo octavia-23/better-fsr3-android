@@ -81,13 +81,17 @@ From recent commits on `main` (`498da45` and `08e210c`), targeting **960×540 �
 | `performance` | 960×540 | RGBA16F | smem | 7.676 (7.835 / 9.424) | 4.277 | — |
 | `ultra`* | 640×360 | RGBA16F | smem | 7.788 (7.828 / 10.044) | 5.953* | — |
 | `balanced` + FG (before)* | 1129×635 | RGBA16F | smem | 12.273* (12.449 / 14.504) | 6.040* | 5.231* (0.313 / **2.790** / 2.126) |
-| `balanced` + FG (after)* | 1129×635 | RGBA16F | smem | 12.315* (12.455 / 14.549) | 6.047* | **4.324*** (0.313 / **1.879** / 2.129) |
-| `balanced` + FG (after)* | 1129×635 | RGBA8 | smem | 12.288* (12.451 / 14.561) | 6.043* | **3.893*** (0.255 / **1.877** / 1.757) |
+| `balanced` + FG (after R1)* | 1129×635 | RGBA16F | smem | 12.315* (12.455 / 14.549) | 6.047* | **4.324*** (0.313 / **1.879** / 2.129) |
+| `balanced` + FG (after R1)* | 1129×635 | RGBA8 | smem | 12.288* (12.451 / 14.561) | 6.043* | **3.893*** (0.255 / **1.877** / 1.757) |
+| `balanced` + FG (after R2, `311deb1`) | 1129×635 | RGBA16F | **quads (auto)** | **7.974** (8.586 / 9.498) | 4.465 | **2.343** (0.193 / **0.823** / 1.316) |
+| `balanced` + FG (after R2, `311deb1`) | 1129×635 | **RGBA8** | **quads (auto)** | **7.965** (8.256 / 9.391) | 4.471 | **2.142** (0.151 / **0.825** / 1.166) |
+| `balanced` + FG (after R2, `311deb1`, `spd_quads=0`) | 1129×635 | RGBA8 | smem | 10.068 (11.494 / 11.935) | 4.281 | 2.606 (0.182 / 1.039 / 1.385) |
 
-*\*Lower Adreno 735 DVFS clock (`Accumulate` ~6.04 ms vs 4.28 ms boost).*
+*\*Lower Adreno 735 DVFS clock (`Accumulate` ~6.04 ms vs ~4.28–4.47 ms boost). All R2 runs executed at `500/500 valid, 0 unavailable` (`41.0°C` at end of sweep).*
 
-- **Subgroup quads (`debug.fsr3.spd_quads=1`):** `LumaPyramid` `0.288 → 0.251 ms` (−12.8%), `ShadingChangePyramid` `0.550 → 0.495 ms` (−10.0%).
-- **`OpticalFlowSearch` tap hoisting (`loadCurrPatch`):** hoisting the 4 current-frame patch taps once per pyramid level cut texture fetches from 448 → 240/pixel (−46.4%, bit-identical SAD) and dropped sustained `OpticalFlowSearch` from **2.790 → 1.879 ms (−32.7%, 1.48× speedup)** on identical clocks (`FrameGen Total` **5.231 → 4.324 ms**, **3.893 ms** with `RGBA8`).
+- **Subgroup quads (`debug.fsr3.spd_quads=1`, now auto-enabled when supported):** `LumaPyramid` `0.288 → 0.251 ms` (−12.8% clock-matched), `ShadingChangePyramid` `0.550 → 0.495 ms` (−10.0% clock-matched).
+- **`OpticalFlowSearch` tap hoisting (R1, `99e55d5`):** cut texture fetches 448 → 240/pixel (−46.4%, bit-identical SAD); clock-matched sustained `OFS` dropped **2.790 → 1.879 ms (−32.7%, 1.48× speedup)**.
+- **`OpticalFlowSearch` diamond L3 + cached L0 SAD (R2, `311deb1`):** cut texture fetches 240 → 160–176/pixel (−60.7% to −64.3% vs original); normalized `OFS/OFP` ratio dropped **8.91× (orig) → 6.00× (R1) → 4.26× (R2)** (**−52% total vs original**), landing at **0.823–0.825 ms** (`FrameGen Total` **2.142 ms** with `RGBA8`, **10.11 ms combined FSR3 + FrameGen**).
 
 ---
 
