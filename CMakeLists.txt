@@ -227,7 +227,9 @@ if(FFXM_INSTALL)
     include(CMakePackageConfigHelpers)
 
     set(_arm_asr_export_targets Arm_ASR_api)
+    set_target_properties(Arm_ASR_api PROPERTIES EXPORT_NAME api)
     if(TARGET Arm_ASR_backend)
+        set_target_properties(Arm_ASR_backend PROPERTIES EXPORT_NAME backend)
         list(APPEND _arm_asr_export_targets Arm_ASR_backend)
     endif()
 
