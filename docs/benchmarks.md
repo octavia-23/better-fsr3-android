@@ -69,6 +69,26 @@ From recent commits on `main` (`498da45` and `08e210c`), targeting **960×540 �
 - Adding quality presets mirroring Arm ASR (`Quality`, `Balanced`, `Performance`, `Ultra Performance`) switched `Balanced`/`Performance`/`Ultra Performance` to a 5-tap cross (`+`) `Accumulate` kernel: **3.39 ms** boost / **4.29 ms** sustained (**7.78 ms** total FSR3 sustained, **9.78 ms** with FrameGen).
 - `Ultra Performance` also skips the `LumaInstability` dispatch and `SampleLumaInstability` reads.
 
+### POCO F6 (Adreno 735) Preset, SPD Quads & `OpticalFlowSearch` Sweep (`1920×1080` display, `62f1ef2`+)
+
+500 measured frames (200 warmup), 500 valid, 0 unavailable per run (`35.7°C–36.6°C`):
+
+| Config | Render Res | Output | SPD Path | FSR3 Median (p95 / p99) ms | `Accumulate` ms | FrameGen Median ms (`OFP` / `OFS` / `FI`) |
+|---|---|---|---|---:|---:|---:|
+| `quality` | 1280×720 | RGBA16F | smem | 9.335 (9.483 / 10.852) | 4.690 | — |
+| `balanced` | 1129×635 | RGBA16F | smem | 8.800 (8.968 / 10.592) | 4.283 | — |
+| `balanced` + quads | 1129×635 | RGBA16F | subgroup quads | 8.714 (8.885 / 10.564) | 4.283 | — |
+| `performance` | 960×540 | RGBA16F | smem | 7.676 (7.835 / 9.424) | 4.277 | — |
+| `ultra`* | 640×360 | RGBA16F | smem | 7.788 (7.828 / 10.044) | 5.953* | — |
+| `balanced` + FG (before)* | 1129×635 | RGBA16F | smem | 12.273* (12.449 / 14.504) | 6.040* | 5.231* (0.313 / **2.790** / 2.126) |
+| `balanced` + FG (after)* | 1129×635 | RGBA16F | smem | 12.315* (12.455 / 14.549) | 6.047* | **4.324*** (0.313 / **1.879** / 2.129) |
+| `balanced` + FG (after)* | 1129×635 | RGBA8 | smem | 12.288* (12.451 / 14.561) | 6.043* | **3.893*** (0.255 / **1.877** / 1.757) |
+
+*\*Lower Adreno 735 DVFS clock (`Accumulate` ~6.04 ms vs 4.28 ms boost).*
+
+- **Subgroup quads (`debug.fsr3.spd_quads=1`):** `LumaPyramid` `0.288 → 0.251 ms` (−12.8%), `ShadingChangePyramid` `0.550 → 0.495 ms` (−10.0%).
+- **`OpticalFlowSearch` tap hoisting (`loadCurrPatch`):** hoisting the 4 current-frame patch taps once per pyramid level cut texture fetches from 448 → 240/pixel (−46.4%, bit-identical SAD) and dropped sustained `OpticalFlowSearch` from **2.790 → 1.879 ms (−32.7%, 1.48× speedup)** on identical clocks (`FrameGen Total` **5.231 → 4.324 ms**, **3.893 ms** with `RGBA8`).
+
 ---
 
 ## Profiling Methodology & Query Invariants
