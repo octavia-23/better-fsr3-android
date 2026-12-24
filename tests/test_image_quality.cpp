@@ -787,7 +787,14 @@ void runUpscalerQualityChecks(VkDeviceContext& devContext, const VkPhysicalDevic
     contextDesc.maxUpscaleSize = { displayW, displayH };
     contextDesc.backendInterface = iface;
     contextDesc.qualityMode = requestedMode;
-    HARNESS_CHECK(arm::ffxmFsr3UpscalerContextCreate(&context, &contextDesc) == FFXM_OK);
+    const arm::FfxmErrorCode createErr = arm::ffxmFsr3UpscalerContextCreate(&context, &contextDesc);
+    if (createErr != FFXM_OK) {
+        std::cerr << "ffxmFsr3UpscalerContextCreate failed with error code: " << static_cast<int>(createErr) << std::endl;
+    }
+    HARNESS_CHECK(createErr == FFXM_OK);
+    if (createErr != FFXM_OK) {
+        return;
+    }
 
     if (requestQuads) {
         arm::FfxmDeviceCapabilities caps = {};
@@ -1269,8 +1276,21 @@ void runFrameGenerationChecks(VkDeviceContext& devContext, const VkPhysicalDevic
         FfxmFrameInterpolationContextDescription fiDesc = {0, {side, side}, fg};
         if (compact) fiDesc.flags |= FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_BACKBUFFER;
         if (compactOutput) fiDesc.flags |= FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT;
-        HARNESS_CHECK(ffxmOpticalflowContextCreate(flow.get(), &ofDesc) == FFXM_OK);
-        HARNESS_CHECK(ffxmFrameInterpolationContextCreate(interp.get(), &fiDesc) == FFXM_OK);
+        const FfxmErrorCode ofErr = ffxmOpticalflowContextCreate(flow.get(), &ofDesc);
+        const FfxmErrorCode fiErr = ffxmFrameInterpolationContextCreate(interp.get(), &fiDesc);
+        if (ofErr != FFXM_OK) {
+            std::cerr << "ffxmOpticalflowContextCreate failed with error code: " << static_cast<int>(ofErr) << std::endl;
+        }
+        if (fiErr != FFXM_OK) {
+            std::cerr << "ffxmFrameInterpolationContextCreate failed with error code: " << static_cast<int>(fiErr) << std::endl;
+        }
+        HARNESS_CHECK(ofErr == FFXM_OK);
+        HARNESS_CHECK(fiErr == FFXM_OK);
+        if (ofErr != FFXM_OK || fiErr != FFXM_OK) {
+            if (ofErr == FFXM_OK) ffxmOpticalflowContextDestroy(flow.get());
+            if (fiErr == FFXM_OK) ffxmFrameInterpolationContextDestroy(interp.get());
+            continue;
+        }
         enum Target { Color, Depth, Motion, PackedDepth, Flow, Result, Scd, Count };
         VulkanTestImage images[Count] = {};
         FfxmResource resources[Count] = {};
