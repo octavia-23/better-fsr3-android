@@ -5,6 +5,14 @@
 
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_samplerless_texture_functions : require
+#if defined(FFX_HALF) && FFX_HALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define FI_H   float16_t
+#define FI_H4  f16vec4
+#else
+#define FI_H   float
+#define FI_H4  vec4
+#endif
 
 layout (set = 0, binding = 0) uniform texture2D r_current_back_buffer;
 layout (set = 0, binding = 1) uniform texture2D r_history_color;
@@ -60,23 +68,23 @@ void main()
     }
 
     vec2 uv = (vec2(pos) + 0.5) * cbFrameInterpolation.fInvDisplaySize;
-    vec4 currWithUi = texelFetch(r_current_back_buffer, pos, 0);
-    vec4 currScene  = (cbFrameInterpolation.uHudLessValid != 0u)
-        ? textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uv, 0.0)
+    FI_H4 currWithUi = FI_H4(texelFetch(r_current_back_buffer, pos, 0));
+    FI_H4 currScene  = (cbFrameInterpolation.uHudLessValid != 0u)
+        ? FI_H4(texelFetch(r_hud_less_color, pos, 0))
         : currWithUi;
 
     // History ping-pong: write this frame's HUD-less color directly instead of a full-screen copy.
     // For multi-frame generation (3x/4x), intermediate sub-frames set uSkipHistoryUpdate = 1
     // so every generated frame reads the same (prev, curr) pair before the final sub-frame commits.
     if (cbFrameInterpolation.uSkipHistoryUpdate == 0u) {
-        imageStore(rw_history_color, pos, currScene);
+        imageStore(rw_history_color, pos, vec4(currScene));
     }
 
     // Reset, camera jump, or widespread scene change: pass current frame through unchanged.
     bool sceneChange = (cbFrameInterpolation.uSceneChangeValid != 0u) &&
         (texelFetch(r_scene_change_detection, ivec2(0, 0), 0).r > cbFrameInterpolation.uSceneChangeThreshold);
     if (cbFrameInterpolation.uReset != 0u || sceneChange) {
-        imageStore(rw_interpolated_output, pos, currWithUi);
+        imageStore(rw_interpolated_output, pos, vec4(currWithUi));
         return;
     }
 
@@ -105,41 +113,41 @@ void main()
 
     // 4. Sample bidirectional colors (history always holds HUD-less scene color).
     //    Skip the redundant current-frame texture fetch on static pixels where uvCurr == uv.
-    vec4 colorCurr = isStatic
+    FI_H4 colorCurr = isStatic
         ? currScene
-        : textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uvCurr, 0.0);
-    vec4 colorPrev = textureLod(sampler2D(r_history_color, s_LinearClamp), uvPrev, 0.0);
+        : FI_H4(textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uvCurr, 0.0));
+    FI_H4 colorPrev = FI_H4(textureLod(sampler2D(r_history_color, s_LinearClamp), uvPrev, 0.0));
 
     // 5. Depth-linear disocclusion testing + soft neighborhood inpainting.
-    //    Linearizing device depth makes the threshold independent of near/far clip ratios,
-    //    reversed-Z and infinite far planes.
+    //    Algebraically eliminate fDepthLinearB from |B/dc - B/dp| / min(B/dc, B/dp)
+    //    -> |dp - dc| / min(dc, dp), cutting 3 FP32 divisions to 1 per pixel.
     float currDepth = textureLod(sampler2D(r_dilated_depth, s_PointClamp), uv, 0.0).r;
     float prevDepth = uintBitsToFloat(textureLod(usampler2D(r_reconstructed_prev_nearest_depth, s_PointClamp), uvPrev, 0.0).r);
-    float currZ = cbFrameInterpolation.fDepthLinearB / max(currDepth + cbFrameInterpolation.fDepthLinearA, 1e-5);
-    float prevZ = cbFrameInterpolation.fDepthLinearB / max(prevDepth + cbFrameInterpolation.fDepthLinearA, 1e-5);
-    float relDepthDelta = abs(currZ - prevZ) / max(min(currZ, prevZ), 1e-4);
+    float dc = max(currDepth + cbFrameInterpolation.fDepthLinearA, 1e-5);
+    float dp = max(prevDepth + cbFrameInterpolation.fDepthLinearA, 1e-5);
+    float relDepthDelta = abs(dp - dc) / max(min(dc, dp), 1e-5);
 
-    float disocc = smoothstep(cbFrameInterpolation.fDepthThreshold * 0.5,
-                              cbFrameInterpolation.fDepthThreshold * 2.0,
-                              relDepthDelta);
+    FI_H disocc = FI_H(smoothstep(cbFrameInterpolation.fDepthThreshold * 0.5,
+                                  cbFrameInterpolation.fDepthThreshold * 2.0,
+                                  relDepthDelta));
 
-    if (disocc > 0.05) {
-        // Neighborhood inpainting from current frame around uvCurr to avoid hard foreground halos
+    if (disocc > FI_H(0.05)) {
+        // Neighborhood inpainting from current frame around uvCurr (s_LinearClamp handles edge clamping).
         vec2 off = cbFrameInterpolation.fInvDisplaySize * 2.0;
-        vec4 n0 = textureLod(sampler2D(r_hud_less_color, s_LinearClamp), clamp(uvCurr + vec2(-off.x, 0.0), vec2(0.001), vec2(0.999)), 0.0);
-        vec4 n1 = textureLod(sampler2D(r_hud_less_color, s_LinearClamp), clamp(uvCurr + vec2( off.x, 0.0), vec2(0.001), vec2(0.999)), 0.0);
-        vec4 n2 = textureLod(sampler2D(r_hud_less_color, s_LinearClamp), clamp(uvCurr + vec2(0.0, -off.y), vec2(0.001), vec2(0.999)), 0.0);
-        vec4 n3 = textureLod(sampler2D(r_hud_less_color, s_LinearClamp), clamp(uvCurr + vec2(0.0,  off.y), vec2(0.001), vec2(0.999)), 0.0);
-        vec4 inpaintCurr = 0.2 * (colorCurr + n0 + n1 + n2 + n3);
-        colorCurr = mix(colorCurr, inpaintCurr, disocc * 0.5);
+        FI_H4 n0 = FI_H4(textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uvCurr + vec2(-off.x, 0.0), 0.0));
+        FI_H4 n1 = FI_H4(textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uvCurr + vec2( off.x, 0.0), 0.0));
+        FI_H4 n2 = FI_H4(textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uvCurr + vec2(0.0, -off.y), 0.0));
+        FI_H4 n3 = FI_H4(textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uvCurr + vec2(0.0,  off.y), 0.0));
+        FI_H4 inpaintCurr = FI_H(0.2) * (colorCurr + n0 + n1 + n2 + n3);
+        colorCurr = mix(colorCurr, inpaintCurr, disocc * FI_H(0.5));
     }
 
-    float wPrev = (1.0 - disocc) * (1.0 - t);
-    float wCurr = 1.0 - wPrev;
+    FI_H wPrev = (FI_H(1.0) - disocc) * FI_H(1.0 - t);
+    FI_H wCurr = FI_H(1.0) - wPrev;
 
-    vec4 interpolatedScene = wCurr * colorCurr + wPrev * colorPrev;
+    FI_H4 interpolatedScene = wCurr * colorCurr + wPrev * colorPrev;
     // Composite HUD/UI from the current frame only - never warp it with motion vectors.
-    vec4 uiDelta = (cbFrameInterpolation.uHudLessValid != 0u)
-        ? max(currWithUi - currScene, vec4(0.0)) : vec4(0.0);
-    imageStore(rw_interpolated_output, pos, interpolatedScene + uiDelta * (1.0 - disocc * 0.5));
+    FI_H4 uiDelta = (cbFrameInterpolation.uHudLessValid != 0u)
+        ? max(currWithUi - currScene, FI_H4(0.0)) : FI_H4(0.0);
+    imageStore(rw_interpolated_output, pos, vec4(interpolatedScene + uiDelta * (FI_H(1.0) - disocc * FI_H(0.5))));
 }

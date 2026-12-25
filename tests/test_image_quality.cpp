@@ -501,6 +501,9 @@ void runMultiFrameGenerationChecks(VkDeviceContext& devContext, const VkPhysical
 void runMultiFrameGenStressChecks(VkDeviceContext& devContext, const VkPhysicalDeviceMemoryProperties& memProps,
                                   VkQueue queue, VkCommandBuffer cmdBuffer);
 
+void runFrameInterpolationBenchmark(VkDeviceContext& devContext, const VkPhysicalDeviceMemoryProperties& memProps,
+                                    VkQueue queue, VkCommandBuffer cmdBuffer);
+
 float HalfToFloat(uint16_t h) {
     uint32_t sign = (h & 0x8000u) << 16;
     uint32_t exp  = (h >> 10) & 0x1Fu;
@@ -537,6 +540,7 @@ int main(int argc, char** argv)
     bool reactiveOnly = false;
     bool mfgOnly = false;
     bool mfgStressOnly = false;
+    bool fiBenchOnly = false;
     const char* modeLabel = "Quality (9-tap)";
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "framegen") == 0) {
@@ -545,6 +549,8 @@ int main(int argc, char** argv)
             mfgOnly = true;
         } else if (std::strcmp(argv[i], "mfgstress") == 0) {
             mfgStressOnly = true;
+        } else if (std::strcmp(argv[i], "fibench") == 0) {
+            fiBenchOnly = true;
         } else if (std::strcmp(argv[i], "hdr") == 0) {
             hdrOnly = true;
         } else if (std::strcmp(argv[i], "dynres") == 0) {
@@ -779,6 +785,8 @@ int main(int argc, char** argv)
         runMultiFrameGenerationChecks(devContext, memProps, queue, cmdBuffer);
     } else if (mfgStressOnly) {
         runMultiFrameGenStressChecks(devContext, memProps, queue, cmdBuffer);
+    } else if (fiBenchOnly) {
+        runFrameInterpolationBenchmark(devContext, memProps, queue, cmdBuffer);
     } else if (hdrOnly) {
         runHdrChecks(devContext, memProps, queue, cmdBuffer);
     } else if (dynResOnly) {
@@ -2527,6 +2535,180 @@ void runMultiFrameGenStressChecks(VkDeviceContext& devContext, const VkPhysicalD
 
     DestroyBuffer(device, &upColor); DestroyBuffer(device, &upMv);
     DestroyBuffer(device, &upDepth); DestroyBuffer(device, &upPacked); DestroyBuffer(device, &rbOut);
+}
+
+void runFrameInterpolationBenchmark(VkDeviceContext& devContext, const VkPhysicalDeviceMemoryProperties& memProps,
+                                    VkQueue queue, VkCommandBuffer cmdBuffer)
+{
+    using namespace arm;
+    const VkDevice device = devContext.vkDevice;
+    const VkPhysicalDevice selectedGpu = devContext.vkPhysicalDevice;
+    const VkImageUsageFlags uavUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    auto pfnCreateQueryPool = reinterpret_cast<PFN_vkCreateQueryPool>(s_pfnRealGetDeviceProcAddr(device, "vkCreateQueryPool"));
+    auto pfnDestroyQueryPool = reinterpret_cast<PFN_vkDestroyQueryPool>(s_pfnRealGetDeviceProcAddr(device, "vkDestroyQueryPool"));
+    auto pfnCmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(s_pfnRealGetDeviceProcAddr(device, "vkCmdResetQueryPool"));
+    auto pfnCmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(s_pfnRealGetDeviceProcAddr(device, "vkCmdWriteTimestamp"));
+    auto pfnGetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(s_pfnRealGetDeviceProcAddr(device, "vkGetQueryPoolResults"));
+    auto pfnResetCommandBuffer = reinterpret_cast<PFN_vkResetCommandBuffer>(s_pfnRealGetDeviceProcAddr(device, "vkResetCommandBuffer"));
+    auto clearImage = reinterpret_cast<PFN_vkCmdClearColorImage>(s_pfnRealGetDeviceProcAddr(device, "vkCmdClearColorImage"));
+    HARNESS_CHECK(pfnCreateQueryPool && pfnDestroyQueryPool && pfnCmdResetQueryPool &&
+                  pfnCmdWriteTimestamp && pfnGetQueryPoolResults && pfnResetCommandBuffer && clearImage);
+
+    VkPhysicalDeviceProperties props = {};
+    s_pfnGetPhysicalDeviceProperties(selectedGpu, &props);
+    const double nsPerTick = static_cast<double>(props.limits.timestampPeriod);
+
+    constexpr uint32_t width = 1920;
+    constexpr uint32_t height = 1080;
+    constexpr uint32_t mvW = 1129; // balanced render res (match POCO F6 sweep)
+    constexpr uint32_t mvH = 635;
+    constexpr uint32_t flowW = (width + 3) / 4;
+    constexpr uint32_t flowH = (height + 3) / 4;
+    constexpr int warmupFrames = 100;
+    constexpr int measureFrames = 400;
+
+    VkQueryPoolCreateInfo qpInfo = {};
+    qpInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpInfo.queryCount = 2;
+    VkQueryPool queryPool = VK_NULL_HANDLE;
+    HARNESS_CHECK(pfnCreateQueryPool(device, &qpInfo, nullptr, &queryPool) == VK_SUCCESS);
+
+    std::cout << "\n=== FrameInterpolation GPU Timestamp Benchmark (" << width << "x" << height
+              << ", mv " << mvW << "x" << mvH << ", " << measureFrames << " frames) ===" << std::endl;
+    std::cout << "Timestamp period: " << nsPerTick << " ns/tick" << std::endl;
+
+    for (bool rgba8Out : {false, true}) {
+        std::vector<uint8_t> memory(ffxmGetScratchMemorySizeVK(selectedGpu, 2));
+        FfxmInterface fg = {};
+        HARNESS_CHECK(ffxmGetInterfaceVK(&fg, ffxmGetDeviceVK(&devContext), memory.data(), memory.size(), 2) == FFXM_OK);
+        auto interp = std::make_unique<FfxmFrameInterpolationContext>();
+        const uint32_t flags = rgba8Out ? FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT : 0u;
+        FfxmFrameInterpolationContextDescription fiDesc = {flags, {width, height}, fg};
+        HARNESS_CHECK(ffxmFrameInterpolationContextCreate(interp.get(), &fiDesc) == FFXM_OK);
+
+        enum Target { Color, HudLess, Depth, Motion, PackedDepth, Flow, Result, Scd, Count };
+        VulkanTestImage images[Count] = {};
+        FfxmResource resources[Count] = {};
+        auto make = [&](Target id, uint32_t w, uint32_t h, VkFormat fmt, FfxmSurfaceFormat sfmt) {
+            HARNESS_CHECK(CreateImage(device, memProps, w, h, fmt, uavUsage, &images[id]));
+            FfxmResourceDescription d = {FFXM_RESOURCE_TYPE_TEXTURE2D, sfmt, w, h, 1, 1,
+                                         FFXM_RESOURCE_FLAGS_NONE, FFXM_RESOURCE_USAGE_UAV};
+            resources[id] = ffxmGetResourceVK(images[id].image, d, nullptr, FFXM_RESOURCE_STATE_UNORDERED_ACCESS);
+        };
+        make(Color, width, height, VK_FORMAT_R16G16B16A16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+        make(HudLess, width, height, VK_FORMAT_R16G16B16A16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+        make(Depth, mvW, mvH, VK_FORMAT_R32_SFLOAT, FFXM_SURFACE_FORMAT_R32_FLOAT);
+        make(Motion, mvW, mvH, VK_FORMAT_R16G16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16_FLOAT);
+        make(PackedDepth, mvW, mvH, VK_FORMAT_R32_UINT, FFXM_SURFACE_FORMAT_R32_UINT);
+        make(Flow, flowW, flowH, VK_FORMAT_R16G16_SFLOAT, FFXM_SURFACE_FORMAT_R16G16_FLOAT);
+        make(Result, width, height,
+             rgba8Out ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT,
+             rgba8Out ? FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM : FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+        make(Scd, 1, 1, VK_FORMAT_R32_UINT, FFXM_SURFACE_FORMAT_R32_UINT);
+
+        const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        auto barrier = [&](VkImage img, VkImageLayout oldL, VkImageLayout newL, VkAccessFlags src, VkAccessFlags dst) {
+            VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img;
+            b.subresourceRange = range;
+            b.oldLayout = oldL; b.newLayout = newL;
+            b.srcAccessMask = src; b.dstAccessMask = dst;
+            s_pfnCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        };
+        {
+            VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            s_pfnBeginCommandBuffer(cmdBuffer, &bi);
+            for (int i = 0; i < Count; ++i) {
+                barrier(images[i].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+                VkClearColorValue cv = {};
+                if (i == Motion) { cv.float32[0] = 0.01f; cv.float32[1] = -0.005f; }
+                else if (i == Flow) { cv.float32[0] = 0.01f; cv.float32[1] = -0.005f; }
+                else if (i == Depth) { cv.float32[0] = 0.5f; }
+                else if (i == PackedDepth) { float d = 0.5f; std::memcpy(&cv.uint32[0], &d, 4); }
+                else if (i == Color || i == HudLess) { cv.float32[0] = 0.4f; cv.float32[1] = 0.5f; cv.float32[2] = 0.6f; cv.float32[3] = 1.0f; }
+                clearImage(cmdBuffer, images[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &range);
+                barrier(images[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            }
+            s_pfnEndCommandBuffer(cmdBuffer);
+            VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmdBuffer;
+            s_pfnQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+            s_pfnQueueWaitIdle(queue);
+            pfnResetCommandBuffer(cmdBuffer, 0);
+        }
+
+        for (bool skipHistory : {false, true}) {
+            std::vector<double> samplesMs;
+            samplesMs.reserve(measureFrames);
+
+            for (int f = 0; f < warmupFrames + measureFrames; ++f) {
+                VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                s_pfnBeginCommandBuffer(cmdBuffer, &bi);
+                pfnCmdResetQueryPool(cmdBuffer, queryPool, 0, 2);
+                pfnCmdWriteTimestamp(cmdBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0);
+
+                FfxmFrameInterpolationDispatchDescription fi = {};
+                fi.commandList = cmdBuffer;
+                fi.currentBackBuffer = resources[Color];
+                fi.hudLessColor = resources[HudLess];
+                fi.currentInterpolatedOutput = resources[Result];
+                fi.opticalFlowVector = resources[Flow];
+                fi.sceneChangeDetection = resources[Scd];
+                fi.dilatedDepth = resources[Depth];
+                fi.dilatedMotionVectors = resources[Motion];
+                fi.reconstructedPrevNearestDepth = resources[PackedDepth];
+                fi.interpolationTime = skipHistory ? 0.333f : 0.5f;
+                fi.reset = (f == 0);
+                fi.skipHistoryUpdate = (f > 0) && skipHistory;
+                fi.cameraNear = 0.1f;
+                fi.cameraFar = 100.0f;
+                fi.depthFlags = FFXM_FRAMEINTERPOLATION_DEPTH_INVERTED;
+                HARNESS_CHECK(ffxmFrameInterpolationContextDispatch(interp.get(), &fi) == FFXM_OK);
+
+                pfnCmdWriteTimestamp(cmdBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1);
+                s_pfnEndCommandBuffer(cmdBuffer);
+                VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &cmdBuffer;
+                s_pfnQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+                s_pfnQueueWaitIdle(queue);
+                pfnResetCommandBuffer(cmdBuffer, 0);
+
+                if (f >= warmupFrames) {
+                    uint64_t ts[2] = {};
+                    HARNESS_CHECK(pfnGetQueryPoolResults(device, queryPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS);
+                    samplesMs.push_back(static_cast<double>(ts[1] - ts[0]) * nsPerTick * 1e-6);
+                }
+            }
+
+            std::sort(samplesMs.begin(), samplesMs.end());
+            const double median = samplesMs[samplesMs.size() / 2];
+            const double p95 = samplesMs[static_cast<size_t>(samplesMs.size() * 0.95)];
+            double sum = 0.0;
+            for (double v : samplesMs) sum += v;
+            const double mean = sum / static_cast<double>(samplesMs.size());
+
+            std::cout << (rgba8Out ? "RGBA8   " : "RGBA16F ")
+                      << "| skipHistory=" << (skipHistory ? "1" : "0")
+                      << " | median: " << (median * 1000.0) << " us (" << median << " ms)"
+                      << " | mean: " << (mean * 1000.0) << " us"
+                      << " | p95: " << (p95 * 1000.0) << " us"
+                      << std::endl;
+        }
+
+        for (int i = 0; i < Count; ++i) DestroyImage(device, &images[i]);
+        HARNESS_CHECK(ffxmFrameInterpolationContextDestroy(interp.get()) == FFXM_OK);
+    }
+
+    pfnDestroyQueryPool(device, queryPool, nullptr);
 }
 
 } // namespace
