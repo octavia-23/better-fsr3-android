@@ -8393,6 +8393,56 @@ int main()
         std::cout << "PASS: Adaptive controller hysteresis, deadband, and thermal bypass verified." << std::endl;
     }
 
+    // Test #12: SwapchainFrameGenerator onPause() clears stale history & jitter window
+    {
+        std::cout << "--- Test: Tier 3 #12 SwapchainFrameGenerator Pause/Resume ---" << std::endl;
+        SwapchainSync sync;
+        SwapchainSync::VulkanFunctions vfn = {};
+        vfn.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) { return VK_SUCCESS; };
+        vfn.vkAcquireNextImageKHR = [](VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t* outIdx) { *outIdx = 0; return VK_SUCCESS; };
+        vfn.vkResetFences = [](VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; };
+        vfn.vkResetCommandBuffer = [](VkCommandBuffer, VkCommandBufferResetFlags) { return VK_SUCCESS; };
+        vfn.vkBeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; };
+        vfn.vkEndCommandBuffer = [](VkCommandBuffer) { return VK_SUCCESS; };
+        vfn.vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) { return VK_SUCCESS; };
+        vfn.vkQueuePresentKHR = [](VkQueue, const VkPresentInfoKHR*) { return VK_SUCCESS; };
+        static uint64_t s_PauseClockNs = 1000000000ull;
+        vfn.getMonotonicTimeNs = []() { return s_PauseClockNs; };
+        vfn.sleepNs = [](uint64_t ns) { s_PauseClockNs += ns; };
+        sync.setVulkanFunctions(vfn);
+        VkCommandBuffer cmds[2] = { (VkCommandBuffer)0x1, (VkCommandBuffer)0x2 };
+        VkSemaphore acq[2] = { (VkSemaphore)0x3, (VkSemaphore)0x4 };
+        std::vector<VkSemaphore> pres = { (VkSemaphore)0x5 };
+        VkFence fns[2] = { (VkFence)0x6, (VkFence)0x7 };
+        std::vector<VkImage> imgs = { (VkImage)0x8 };
+        sync.init((VkDevice)0x10, (VkQueue)0x20, (VkSwapchainKHR)0x30, imgs, cmds, acq, pres, fns);
+
+        SwapchainFrameGenerator fg;
+        SwapchainFrameGenerator::Config fgCfg;
+        fgCfg.enabled = true;
+        fgCfg.multiplier = 4;
+        fgCfg.targetDisplayFps = 120;
+        fg.init(&sync, nullptr, nullptr, fgCfg);
+        SwapchainFrameGenerator::TimingHooks hooks = {};
+        hooks.getMonotonicTimeNs = []() { return s_PauseClockNs; };
+        hooks.sleepNs = [](uint64_t ns) { s_PauseClockNs += ns; };
+        fg.setTimingHooks(hooks);
+
+        SwapchainFrameGenerator::FrameInput fi = {};
+        auto r0 = fg.processFrame(fi);
+        TEST_CHECK(r0.status == FFXM_OK && r0.realFramePresented && !r0.interpolatedFramePresented);
+        // Simulate 2-second app pause followed by resume.
+        s_PauseClockNs += 2000000000ull;
+        fg.onPause();
+        auto r1 = fg.processFrame(fi);
+        TEST_CHECK(r1.status == FFXM_OK && r1.realFramePresented && !r1.interpolatedFramePresented);
+        TEST_CHECK(fg.stats().presentationMaxJitterMs == 0.0);
+        // Next frame resumes clean 4x cadence (3 interp + 1 real).
+        auto r2 = fg.processFrame(fi);
+        TEST_CHECK(r2.status == FFXM_OK && r2.realFramePresented && r2.interpolatedFramePresented);
+        std::cout << "PASS: SwapchainFrameGenerator pause/resume lifecycle verified." << std::endl;
+    }
+
     std::cout << "============================================================" << std::endl;
     std::cout << "Summary: " << g_TestPasses << " checks PASSED, " << g_TestFailures << " FAILED." << std::endl;
     std::cout << "============================================================" << std::endl;

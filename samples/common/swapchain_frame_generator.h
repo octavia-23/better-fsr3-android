@@ -108,17 +108,20 @@ public:
               FfxmFrameInterpolationContext* fiContext,
               const Config& config)
     {
+        // Stop any active pacer thread BEFORE resetting state to prevent stats_/state races.
+        shutdownPacer();
         sync_ = sync;
         ofContext_ = ofContext;
         fiContext_ = fiContext;
         setConfig(config);
         resetState();
-        shutdownPacer();
         if (config_.useDecoupledPacer && sync_) {
             FfxmFramePacerDescription pd = {};
             pd.mode = config_.pacingMode;
             pd.targetDisplayFps = config_.targetDisplayFps;
-            pd.maxQueueDepth = 2;
+            // Size queue to fit full MFG burst (e.g. 3x -> 3 items, 4x -> 4 items) without dropping.
+            const uint32_t clampedMult = (config_.multiplier < 2u) ? 2u : (config_.multiplier > 4u ? 4u : config_.multiplier);
+            pd.maxQueueDepth = clampedMult;
             pd.decoupledThread = true;
             pd.dropWhenFull = true;
             pd.callbacks.callbackUserData = this;
@@ -166,6 +169,16 @@ public:
         hasPreviousFrame_ = false;
         lastPresentTimeNs_ = 0;
         totalComputeOverheadMs_ = 0.0;
+        computeSamples_ = 0;
+    }
+
+    /// Call on Android APP_CMD_PAUSE / lost swapchain so resume does not interpolate
+    /// across stale history or inject a multi-second fake interval into jitter metrics.
+    void onPause()
+    {
+        hasPreviousFrame_ = false;
+        lastPresentTimeNs_ = 0;
+        recentIntervalsNs_.clear();
     }
 
     FrameResult processFrame(const FrameInput& input)
@@ -266,6 +279,9 @@ public:
                 FfxmErrorCode err = ffxmFrameInterpolationContextDispatch(fiContext_, &fiDesc);
                 if (err != FFXM_OK) {
                     result.status = err;
+                    // Reset history tracking so the next frame does not blend against a half-committed MFG pair.
+                    hasPreviousFrame_ = false;
+                    lastPresentTimeNs_ = 0;
                     presentRealOnly(result);
                     return result;
                 }
@@ -276,7 +292,8 @@ public:
         double overheadMs = (tEndCompute >= tStartCompute) ? (double)(tEndCompute - tStartCompute) * 1e-6 : 0.0;
         result.frameGenComputeOverheadMs = overheadMs;
         totalComputeOverheadMs_ += overheadMs;
-        stats_.meanComputeOverheadMs = totalComputeOverheadMs_ / (double)(stats_.totalInterpolatedPresents + 1);
+        computeSamples_++;
+        stats_.meanComputeOverheadMs = totalComputeOverheadMs_ / (double)computeSamples_;
         if (overheadMs > stats_.maxComputeOverheadMs) {
             stats_.maxComputeOverheadMs = overheadMs;
         }
@@ -305,6 +322,7 @@ public:
             paceToNextCadenceTick();
             uint32_t interpImageIndex = 0;
             if (!sync_->beginFrame(&interpImageIndex) || !sync_->endFrame(interpImageIndex)) {
+                lastPresentTimeNs_ = 0;
                 result.status = FFXM_ERROR_BACKEND_API_ERROR;
                 return result;
             }
@@ -319,10 +337,12 @@ public:
 
         uint32_t realImageIndex = 0;
         if (!sync_->beginFrame(&realImageIndex)) {
+            lastPresentTimeNs_ = 0;
             result.status = FFXM_ERROR_BACKEND_API_ERROR;
             return result;
         }
         if (!sync_->endFrame(realImageIndex)) {
+            lastPresentTimeNs_ = 0;
             result.status = FFXM_ERROR_BACKEND_API_ERROR;
             return result;
         }
@@ -438,6 +458,7 @@ private:
     bool                           hasPreviousFrame_      = false;
     uint64_t                       lastPresentTimeNs_     = 0;
     double                         totalComputeOverheadMs_= 0.0;
+    uint64_t                       computeSamples_        = 0;
     std::vector<uint64_t>          recentIntervalsNs_;
 };
 
