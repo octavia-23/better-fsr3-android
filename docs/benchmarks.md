@@ -86,12 +86,15 @@ From recent commits on `main` (`498da45` and `08e210c`), targeting **960×540 �
 | `balanced` + FG (after R2, `311deb1`) | 1129×635 | RGBA16F | **quads (auto)** | **7.974** (8.586 / 9.498) | 4.465 | **2.343** (0.193 / **0.823** / 1.316) |
 | `balanced` + FG (after R2, `311deb1`) | 1129×635 | **RGBA8** | **quads (auto)** | **7.965** (8.256 / 9.391) | 4.471 | **2.142** (0.151 / **0.825** / 1.166) |
 | `balanced` + FG (after R2, `311deb1`, `spd_quads=0`) | 1129×635 | RGBA8 | smem | 10.068 (11.494 / 11.935) | 4.281 | 2.606 (0.182 / 1.039 / 1.385) |
+| `balanced` + FG (Tier 1, `1506020`) | 1129×635 | RGBA16F | **quads (auto)** | **7.893** (8.433 / 9.534) | **3.624** | **2.372** (0.237 / **0.805** / 1.326) |
+| `balanced` + FG (Tier 1, `1506020`)* | 1129×635 | **RGBA8** | **quads (auto)** | 11.070* (11.163 / 13.224) | 5.114* | 3.129* (0.270 / 1.178 / 1.680) |
 
-*\*Lower Adreno 735 DVFS clock (`Accumulate` ~6.04 ms vs ~4.28–4.47 ms boost). All R2 runs executed at `500/500 valid, 0 unavailable` (`41.0°C` at end of sweep).*
+*\*Lower Adreno 735 DVFS clock (`Accumulate` ~6.04 ms vs ~4.28–4.47 ms boost on R1/R2; `PrepareInputs` `2.606` vs `1.881 ms`, ~`1.385×` slower clock on Tier 1 `RGBA8` run). All R2 and Tier 1 runs executed at `500/500 valid, 0 unavailable`.*
 
 - **Subgroup quads (`debug.fsr3.spd_quads=1`, now auto-enabled when supported):** `LumaPyramid` `0.288 → 0.251 ms` (−12.8% clock-matched), `ShadingChangePyramid` `0.550 → 0.495 ms` (−10.0% clock-matched).
 - **`OpticalFlowSearch` tap hoisting (R1, `99e55d5`):** cut texture fetches 448 → 240/pixel (−46.4%, bit-identical SAD); clock-matched sustained `OFS` dropped **2.790 → 1.879 ms (−32.7%, 1.48× speedup)**.
 - **`OpticalFlowSearch` diamond L3 + cached L0 SAD (R2, `311deb1`):** cut texture fetches 240 → 160–176/pixel (−60.7% to −64.3% vs original); normalized `OFS/OFP` ratio dropped **8.91× (orig) → 6.00× (R1) → 4.26× (R2)** (**−52% total vs original**), landing at **0.823–0.825 ms** (`FrameGen Total` **2.142 ms** with `RGBA8`, **10.11 ms combined FSR3 + FrameGen**).
+- **Tier 1 compact history & FP16 EPZS-lite (`1506020`):** splitting `INTERNAL_UPSCALED_COLOR_1/2` into `B10G11R11_UFLOAT_PACK32` + `R8_UNORM` lock dropped **`Accumulate` `4.465 → 3.624 ms` (−18.8%, −0.84 ms)** — reducing `Accumulate` from 56.0% to **45.9%** of FSR3 time (`PrepareInputs` `1.881 ms` + `PrepareReactivity` `1.146 ms` = `3.027 ms`, now 38.4% of FSR3). `OFS` median reached **`0.805 ms`** (`min 0.624 ms` with static early-out). WSI probe confirmed `displayTiming=yes`, `swapchainMaint1=yes` (`presentId`/`presentWait`/`presentTiming=no` on Adreno driver `0.762.1`).
 
 ---
 

@@ -499,9 +499,19 @@ bool VkContext::setWindowFrameRate(ANativeWindow* window, float frameRate, int8_
         return false;
     }
     using PfnSetFrameRate = int32_t (*)(ANativeWindow*, float, int8_t);
-    static PfnSetFrameRate pfnSetFrameRate = reinterpret_cast<PfnSetFrameRate>(
-        dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+    static PfnSetFrameRate pfnSetFrameRate = []() -> PfnSetFrameRate {
+        // ANativeWindow_setFrameRate resides in libnativewindow.so (re-exported by libandroid.so on API 30+).
+        auto tryLib = [](const char* libName, int flags) -> PfnSetFrameRate {
+            void* handle = dlopen(libName, flags);
+            return handle ? reinterpret_cast<PfnSetFrameRate>(dlsym(handle, "ANativeWindow_setFrameRate")) : nullptr;
+        };
+        if (auto p = tryLib("libandroid.so", RTLD_NOW | RTLD_NOLOAD)) return p;
+        if (auto p = tryLib("libnativewindow.so", RTLD_NOW)) return p;
+        if (auto p = tryLib("libandroid.so", RTLD_NOW)) return p;
+        return reinterpret_cast<PfnSetFrameRate>(dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+    }();
     if (!pfnSetFrameRate) {
+        LOGW("ANativeWindow_setFrameRate symbol unavailable on this Android build");
         return false;
     }
     const int32_t rc = pfnSetFrameRate(window, frameRate, compatibility);
