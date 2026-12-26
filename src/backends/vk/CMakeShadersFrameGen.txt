@@ -19,17 +19,19 @@ set(OF_PREPARE_PERMUTATION_HEADER "${FFXM_PASS_SHADER_OUTPUT_PATH}/ffxm_opticalf
 
 if(EXISTS "${OF_PREPARE_SHADER}")
     file(RELATIVE_PATH OF_REL_SHADER_PREPARE "${CMAKE_SOURCE_DIR}" "${OF_PREPARE_SHADER}")
+    ffxm_manifest_permutation_args(ffxm_opticalflow_prepare_pass OF_PREPARE_PERMUTATION_ARGS)
     add_custom_command(
         OUTPUT ${OF_PREPARE_PERMUTATION_HEADER}
         COMMAND ${FFXM_SC_EXECUTABLE}
             ${FRAMEGEN_BASE_ARGS}
             ${FRAMEGEN_GLSL_BASE_ARGS}
+            ${OF_PREPARE_PERMUTATION_ARGS}
             "-I${FRAMEGEN_REL_GPU_PATH}"
             -name=ffxm_opticalflow_prepare_pass
             -output=${FRAMEGEN_REL_OUTPUT}
             ${OF_REL_SHADER_PREPARE}
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        DEPENDS ${OF_PREPARE_SHADER}
+        DEPENDS ${OF_PREPARE_SHADER} "${FFXM_SHADER_MANIFEST_PATH}"
         COMMENT "Compiling Optical Flow Prepare shader permutations with FidelityFX-SC..."
         VERBATIM
     )
@@ -42,17 +44,19 @@ set(OF_SEARCH_PERMUTATION_HEADER "${FFXM_PASS_SHADER_OUTPUT_PATH}/ffxm_opticalfl
 
 if(EXISTS "${OF_SEARCH_SHADER}")
     file(RELATIVE_PATH OF_REL_SHADER_SEARCH "${CMAKE_SOURCE_DIR}" "${OF_SEARCH_SHADER}")
+    ffxm_manifest_permutation_args(ffxm_opticalflow_search_pass OF_SEARCH_PERMUTATION_ARGS)
     add_custom_command(
         OUTPUT ${OF_SEARCH_PERMUTATION_HEADER}
         COMMAND ${FFXM_SC_EXECUTABLE}
             ${FRAMEGEN_BASE_ARGS}
             ${FRAMEGEN_GLSL_BASE_ARGS}
+            ${OF_SEARCH_PERMUTATION_ARGS}
             "-I${FRAMEGEN_REL_GPU_PATH}"
             -name=ffxm_opticalflow_search_pass
             -output=${FRAMEGEN_REL_OUTPUT}
             ${OF_REL_SHADER_SEARCH}
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        DEPENDS ${OF_SEARCH_SHADER}
+        DEPENDS ${OF_SEARCH_SHADER} "${FFXM_SHADER_MANIFEST_PATH}"
         COMMENT "Compiling Optical Flow Search shader permutations with FidelityFX-SC..."
         VERBATIM
     )
@@ -65,18 +69,19 @@ set(FI_INTERPOLATE_PERMUTATION_HEADER "${FFXM_PASS_SHADER_OUTPUT_PATH}/ffxm_fram
 
 if(EXISTS "${FI_INTERPOLATE_SHADER}")
     file(RELATIVE_PATH FI_REL_SHADER_INTERPOLATE "${CMAKE_SOURCE_DIR}" "${FI_INTERPOLATE_SHADER}")
+    ffxm_manifest_permutation_args(ffxm_frameinterpolation_pass FI_INTERPOLATE_PERMUTATION_ARGS)
     add_custom_command(
         OUTPUT ${FI_INTERPOLATE_PERMUTATION_HEADER}
         COMMAND ${FFXM_SC_EXECUTABLE}
             ${FRAMEGEN_BASE_ARGS}
             ${FRAMEGEN_GLSL_BASE_ARGS}
+            ${FI_INTERPOLATE_PERMUTATION_ARGS}
             "-I${FRAMEGEN_REL_GPU_PATH}"
-            -DFFXM_FI_RGBA8_OUTPUT={0,1}
             -name=ffxm_frameinterpolation_pass
             -output=${FRAMEGEN_REL_OUTPUT}
             ${FI_REL_SHADER_INTERPOLATE}
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        DEPENDS ${FI_INTERPOLATE_SHADER}
+        DEPENDS ${FI_INTERPOLATE_SHADER} "${FFXM_SHADER_MANIFEST_PATH}"
         COMMENT "Compiling Frame Interpolation shader permutations with FidelityFX-SC..."
         VERBATIM
     )

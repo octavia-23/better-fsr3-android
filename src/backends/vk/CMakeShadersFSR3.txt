@@ -17,14 +17,6 @@ file(RELATIVE_PATH FSR3_REL_OUTPUT "${CMAKE_SOURCE_DIR}" "${FFXM_PASS_SHADER_OUT
 set(FSR3_GLSL_BASE_ARGS
     -compiler=glslang -glslangexe=${FSR3_REL_GLSLANG} -V -S comp --target-env vulkan1.1 -Os -DFFX_GLSL=1 -DFFXM_GLSL=1 -DFFXM_SPD_NO_WAVE_OPERATIONS=1 -DFFX_SPD_NO_WAVE_OPERATIONS=1)
 
-set(FSR3_PERMUTATION_ARGS
-    -DFFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE={0,1}
-    -DFFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT={0,1}
-    -DFFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS={0,1}
-    -DFFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS={0,1}
-    -DFFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH={0,1}
-    -DFFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING={0,1})
-
 set(FSR3_PREPARE_INPUTS_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass.glsl")
 set(FSR3_PREPARE_INPUTS_PERMUTATION_HEADER "${FFXM_PASS_SHADER_OUTPUT_PATH}/ffxm_fsr3upscaler_prepare_inputs_pass_permutations.h")
 
@@ -35,12 +27,14 @@ endif()
 
 file(RELATIVE_PATH FSR3_REL_SHADER_PREPARE "${CMAKE_SOURCE_DIR}" "${FSR3_PREPARE_INPUTS_SHADER}")
 
+ffxm_manifest_permutation_args(ffxm_fsr3upscaler_prepare_inputs_pass FSR3_PREPARE_INPUTS_PERMUTATION_ARGS)
+
 add_custom_command(
     OUTPUT ${FSR3_PREPARE_INPUTS_PERMUTATION_HEADER}
     COMMAND ${FFXM_SC_EXECUTABLE}
         ${FSR3_BASE_ARGS}
         ${FSR3_GLSL_BASE_ARGS}
-        ${FSR3_PERMUTATION_ARGS}
+        ${FSR3_PREPARE_INPUTS_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
         -name=ffxm_fsr3upscaler_prepare_inputs_pass
@@ -48,6 +42,8 @@ add_custom_command(
         ${FSR3_REL_SHADER_PREPARE}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${FSR3_PREPARE_INPUTS_SHADER}
+            "${FFXM_GPU_PATH}/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h"
+            "${FFXM_SHADER_MANIFEST_PATH}"
     COMMENT "Compiling FSR3 PrepareInputs shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -63,15 +59,16 @@ endif()
 
 file(RELATIVE_PATH FSR3_REL_SHADER_LUMA "${CMAKE_SOURCE_DIR}" "${FSR3_LUMA_PYRAMID_SHADER}")
 
+ffxm_manifest_permutation_args(ffxm_fsr3upscaler_luma_pyramid_pass FSR3_LUMA_PYRAMID_PERMUTATION_ARGS)
+
 add_custom_command(
     OUTPUT ${FSR3_LUMA_PYRAMID_PERMUTATION_HEADER}
     COMMAND ${FFXM_SC_EXECUTABLE}
         ${FSR3_BASE_ARGS}
         ${FSR3_GLSL_BASE_ARGS}
-        ${FSR3_PERMUTATION_ARGS}
+        ${FSR3_LUMA_PYRAMID_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
-        -DFFXM_FSR3_SPD_QUADS={0,1}
         -name=ffxm_fsr3upscaler_luma_pyramid_pass
         -output=${FSR3_REL_OUTPUT}
         ${FSR3_REL_SHADER_LUMA}
@@ -79,6 +76,7 @@ add_custom_command(
     DEPENDS ${FSR3_LUMA_PYRAMID_SHADER}
             "${FFXM_GPU_PATH}/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h"
             "${FFXM_GPU_PATH}/spd/ffxm_spd.h"
+            "${FFXM_SHADER_MANIFEST_PATH}"
     COMMENT "Compiling FSR3 Compute Luminance Pyramid shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -94,15 +92,16 @@ endif()
 
 file(RELATIVE_PATH FSR3_REL_SHADER_SHADING_CHANGE "${CMAKE_SOURCE_DIR}" "${FSR3_SHADING_CHANGE_PYRAMID_SHADER}")
 
+ffxm_manifest_permutation_args(ffxm_fsr3upscaler_shading_change_pyramid_pass FSR3_SC_PYRAMID_PERMUTATION_ARGS)
+
 add_custom_command(
     OUTPUT ${FSR3_SHADING_CHANGE_PYRAMID_PERMUTATION_HEADER}
     COMMAND ${FFXM_SC_EXECUTABLE}
         ${FSR3_BASE_ARGS}
         ${FSR3_GLSL_BASE_ARGS}
-        ${FSR3_PERMUTATION_ARGS}
+        ${FSR3_SC_PYRAMID_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
-        -DFFXM_FSR3_SPD_QUADS={0,1}
         -name=ffxm_fsr3upscaler_shading_change_pyramid_pass
         -output=${FSR3_REL_OUTPUT}
         ${FSR3_REL_SHADER_SHADING_CHANGE}
@@ -110,6 +109,7 @@ add_custom_command(
     DEPENDS ${FSR3_SHADING_CHANGE_PYRAMID_SHADER}
             "${FFXM_GPU_PATH}/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h"
             "${FFXM_GPU_PATH}/spd/ffxm_spd.h"
+            "${FFXM_SHADER_MANIFEST_PATH}"
     COMMENT "Compiling FSR3 Compute Shading Change Pyramid shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -125,19 +125,21 @@ endif()
 
 file(RELATIVE_PATH FSR3_REL_SHADER_SHADING_PASS "${CMAKE_SOURCE_DIR}" "${FSR3_SHADING_CHANGE_SHADER}")
 
+ffxm_manifest_permutation_args(ffxm_fsr3upscaler_shading_change_pass FSR3_SHADING_CHANGE_PERMUTATION_ARGS)
+
 add_custom_command(
     OUTPUT ${FSR3_SHADING_CHANGE_PERMUTATION_HEADER}
     COMMAND ${FFXM_SC_EXECUTABLE}
         ${FSR3_BASE_ARGS}
         ${FSR3_GLSL_BASE_ARGS}
-        ${FSR3_PERMUTATION_ARGS}
+        ${FSR3_SHADING_CHANGE_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
         -name=ffxm_fsr3upscaler_shading_change_pass
         -output=${FSR3_REL_OUTPUT}
         ${FSR3_REL_SHADER_SHADING_PASS}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${FSR3_SHADING_CHANGE_SHADER}
+    DEPENDS ${FSR3_SHADING_CHANGE_SHADER} "${FFXM_SHADER_MANIFEST_PATH}"
     COMMENT "Compiling FSR3 Compute Shading Change shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -153,12 +155,14 @@ endif()
 
 file(RELATIVE_PATH FSR3_REL_SHADER_PREPARE_REACTIVITY "${CMAKE_SOURCE_DIR}" "${FSR3_PREPARE_REACTIVITY_SHADER}")
 
+ffxm_manifest_permutation_args(ffxm_fsr3upscaler_prepare_reactivity_pass FSR3_PREPARE_REACTIVITY_PERMUTATION_ARGS)
+
 add_custom_command(
     OUTPUT ${FSR3_PREPARE_REACTIVITY_PERMUTATION_HEADER}
     COMMAND ${FFXM_SC_EXECUTABLE}
         ${FSR3_BASE_ARGS}
         ${FSR3_GLSL_BASE_ARGS}
-        ${FSR3_PERMUTATION_ARGS}
+        ${FSR3_PREPARE_REACTIVITY_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
         -name=ffxm_fsr3upscaler_prepare_reactivity_pass
@@ -166,6 +170,8 @@ add_custom_command(
         ${FSR3_REL_SHADER_PREPARE_REACTIVITY}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${FSR3_PREPARE_REACTIVITY_SHADER}
+            "${FFXM_GPU_PATH}/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h"
+            "${FFXM_SHADER_MANIFEST_PATH}"
     COMMENT "Compiling FSR3 Prepare Reactivity shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -181,19 +187,23 @@ endif()
 
 file(RELATIVE_PATH FSR3_REL_SHADER_LUMA_INSTABILITY "${CMAKE_SOURCE_DIR}" "${FSR3_LUMA_INSTABILITY_SHADER}")
 
+ffxm_manifest_permutation_args(ffxm_fsr3upscaler_luma_instability_pass FSR3_LUMA_INSTABILITY_PERMUTATION_ARGS)
+
 add_custom_command(
     OUTPUT ${FSR3_LUMA_INSTABILITY_PERMUTATION_HEADER}
     COMMAND ${FFXM_SC_EXECUTABLE}
         ${FSR3_BASE_ARGS}
         ${FSR3_GLSL_BASE_ARGS}
-        ${FSR3_PERMUTATION_ARGS}
+        ${FSR3_LUMA_INSTABILITY_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
         -name=ffxm_fsr3upscaler_luma_instability_pass
         -output=${FSR3_REL_OUTPUT}
         ${FSR3_REL_SHADER_LUMA_INSTABILITY}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${FSR3_LUMA_INSTABILITY_SHADER} "${FFXM_GPU_PATH}/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+    DEPENDS ${FSR3_LUMA_INSTABILITY_SHADER}
+            "${FFXM_GPU_PATH}/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+            "${FFXM_SHADER_MANIFEST_PATH}"
     COMMENT "Compiling FSR3 Compute Luma Instability shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -209,11 +219,7 @@ endif()
 
 file(RELATIVE_PATH FSR3_REL_SHADER_ACCUMULATE "${CMAKE_SOURCE_DIR}" "${FSR3_ACCUMULATE_SHADER}")
 
-set(FSR3_ACCUMULATE_PERMUTATION_ARGS
-    ${FSR3_PERMUTATION_ARGS}
-    -DFFX_FSR3UPSCALER_OPTION_SHADER_OPT_BALANCED={0,1}
-    -DFFX_FSR3UPSCALER_OPTION_SHADER_OPT_PERFORMANCE={0,1}
-    -DFFX_FSR3UPSCALER_OPTION_SHADER_OPT_ULTRA_PERFORMANCE={0,1})
+ffxm_manifest_permutation_args(ffxm_fsr3upscaler_accumulate_pass FSR3_ACCUMULATE_PERMUTATION_ARGS)
 
 add_custom_command(
     OUTPUT ${FSR3_ACCUMULATE_PERMUTATION_HEADER}
@@ -229,6 +235,8 @@ add_custom_command(
         ${FSR3_REL_SHADER_ACCUMULATE}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${FSR3_ACCUMULATE_SHADER}
+            "${FFXM_GPU_PATH}/fsr3upscaler/ffx_fsr3upscaler_accumulate.h"
+            "${FFXM_SHADER_MANIFEST_PATH}"
     COMMENT "Compiling FSR3 Accumulate shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -244,13 +252,15 @@ endif()
 
 file(RELATIVE_PATH FSR3_REL_SHADER_RCAS "${CMAKE_SOURCE_DIR}" "${FSR3_RCAS_SHADER}")
 
+ffxm_manifest_permutation_args(ffxm_fsr3upscaler_rcas_pass FSR3_RCAS_PERMUTATION_ARGS)
+
 add_custom_command(
     OUTPUT ${FSR3_RCAS_PERMUTATION_HEADER}
     COMMAND ${FFXM_SC_EXECUTABLE}
         ${FSR3_BASE_ARGS}
         -DFFX_HALF=1 -DFFXM_HALF=1
         ${FSR3_GLSL_BASE_ARGS}
-        ${FSR3_PERMUTATION_ARGS}
+        ${FSR3_RCAS_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
         "-I${FSR3_REL_GPU_PATH}/fsr1"
@@ -260,7 +270,7 @@ add_custom_command(
         -output=${FSR3_REL_OUTPUT}
         ${FSR3_REL_SHADER_RCAS}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${FSR3_RCAS_SHADER}
+    DEPENDS ${FSR3_RCAS_SHADER} "${FFXM_SHADER_MANIFEST_PATH}"
     COMMENT "Compiling FSR3 RCAS shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -276,13 +286,15 @@ endif()
 
 file(RELATIVE_PATH FSR3_REL_SHADER_AUTOGEN_REACTIVE "${CMAKE_SOURCE_DIR}" "${FSR3_AUTOGEN_REACTIVE_SHADER}")
 
+ffxm_manifest_permutation_args(ffxm_fsr3upscaler_autogen_reactive_pass FSR3_AUTOGEN_REACTIVE_PERMUTATION_ARGS)
+
 add_custom_command(
     OUTPUT ${FSR3_AUTOGEN_REACTIVE_PERMUTATION_HEADER}
     COMMAND ${FFXM_SC_EXECUTABLE}
         ${FSR3_BASE_ARGS}
         -DFFX_HALF=1 -DFFXM_HALF=1
         ${FSR3_GLSL_BASE_ARGS}
-        ${FSR3_PERMUTATION_ARGS}
+        ${FSR3_AUTOGEN_REACTIVE_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
         "-I${FSR3_REL_GPU_PATH}/fsr1"
@@ -292,7 +304,7 @@ add_custom_command(
         -output=${FSR3_REL_OUTPUT}
         ${FSR3_REL_SHADER_AUTOGEN_REACTIVE}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${FSR3_AUTOGEN_REACTIVE_SHADER}
+    DEPENDS ${FSR3_AUTOGEN_REACTIVE_SHADER} "${FFXM_SHADER_MANIFEST_PATH}"
     COMMENT "Compiling FSR3 Autogen Reactive shader permutations with FidelityFX-SC..."
     VERBATIM
 )
@@ -308,13 +320,15 @@ endif()
 
 file(RELATIVE_PATH FSR3_REL_SHADER_DEBUG_VIEW "${CMAKE_SOURCE_DIR}" "${FSR3_DEBUG_VIEW_SHADER}")
 
+ffxm_manifest_permutation_args(ffxm_fsr3upscaler_debug_view_pass FSR3_DEBUG_VIEW_PERMUTATION_ARGS)
+
 add_custom_command(
     OUTPUT ${FSR3_DEBUG_VIEW_PERMUTATION_HEADER}
     COMMAND ${FFXM_SC_EXECUTABLE}
         ${FSR3_BASE_ARGS}
         -DFFX_HALF=1 -DFFXM_HALF=1
         ${FSR3_GLSL_BASE_ARGS}
-        ${FSR3_PERMUTATION_ARGS}
+        ${FSR3_DEBUG_VIEW_PERMUTATION_ARGS}
         "-I${FSR3_REL_GPU_PATH}"
         "-I${FSR3_REL_GPU_PATH}/fsr3upscaler"
         "-I${FSR3_REL_GPU_PATH}/fsr1"
@@ -324,7 +338,7 @@ add_custom_command(
         -output=${FSR3_REL_OUTPUT}
         ${FSR3_REL_SHADER_DEBUG_VIEW}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${FSR3_DEBUG_VIEW_SHADER}
+    DEPENDS ${FSR3_DEBUG_VIEW_SHADER} "${FFXM_SHADER_MANIFEST_PATH}"
     COMMENT "Compiling FSR3 Debug View shader permutations with FidelityFX-SC..."
     VERBATIM
 )
