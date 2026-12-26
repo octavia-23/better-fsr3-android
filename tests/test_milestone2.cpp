@@ -7702,6 +7702,24 @@ static void TestPhase5FrameGenerationArchitecture()
         const auto* cbData = reinterpret_cast<const FrameInterpolationConstants*>(s_ScheduledGpuJobs[0].computeJobDescriptor.cbs[0].data);
         TEST_CHECK(cbData->uExternalPrevHistory == 1u);
 
+        // Premultiplied-alpha uiColor overlay: mismatched dimensions rejected; valid uiColor sets uUiColorValid == 1.
+        static int s_UiDummy = 100;
+        badFi = fiDisp;
+        badFi.uiColor.resource = &s_UiDummy;
+        badFi.uiColor.description.width = 640;
+        badFi.uiColor.description.height = 360;
+        TEST_CHECK(ffxmFrameInterpolationContextDispatch(&ctx, &badFi) == FFXM_ERROR_INVALID_ARGUMENT);
+        TEST_CHECK(priv->frameIndex == 2);
+
+        auto uiFi = fiDisp;
+        uiFi.uiColor.resource = &s_UiDummy;
+        ResetDispatchTrackers();
+        TEST_CHECK(ffxmFrameInterpolationContextDispatch(&ctx, &uiFi) == FFXM_OK);
+        TEST_CHECK(priv->frameIndex == 3);
+        const auto* uiCbData = reinterpret_cast<const FrameInterpolationConstants*>(s_ScheduledGpuJobs[0].computeJobDescriptor.cbs[0].data);
+        TEST_CHECK(uiCbData->uUiColorValid == 1u);
+        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.srvTextures[8].internalIndex != -1);
+
         // Destruction
         int historyIdx0 = priv->historyColor[0].internalIndex;
         int historyIdx1 = priv->historyColor[1].internalIndex;

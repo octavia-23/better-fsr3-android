@@ -34,6 +34,11 @@ struct DeviceCapabilities {
     bool     presentWaitSupported       = false;  // VK_KHR_present_wait (optional)
     bool     swapchainMaintenance1Supported = false; // VK_EXT_swapchain_maintenance1 (optional)
     bool     presentTimingSupported     = false;  // VK_EXT_present_timing (optional)
+    bool     pushDescriptorSupported    = false;  // VK_KHR_push_descriptor (optional)
+    bool     qcomImageProcessing        = false;  // VK_QCOM_image_processing (optional)
+    bool     qcomImageProcessing2       = false;  // VK_QCOM_image_processing2 (optional)
+    bool     dynamicRenderingLocalRead  = false;  // VK_KHR_dynamic_rendering_local_read (optional)
+    bool     asyncComputeQueueAvailable = false;  // Dedicated async compute queue family found
 
     bool sufficientForArmAsr() const {
         return spirv14 && shaderFloat16 && storage16bit &&

@@ -483,6 +483,9 @@ typedef struct FfxmDeviceCapabilities {
     bool                            computeQuadSupported;                   ///< Compute shaders support subgroup quad operations.
     bool                            r11g11b10StorageSupported;              ///< B10G11R11_UFLOAT_PACK32 supports sampled + storage images.
     bool                            rg8UnormStorageSupported;               ///< R8G8_UNORM supports sampled + storage images.
+    bool                            pushDescriptorSupported;                ///< VK_KHR_push_descriptor is available.
+    bool                            qcomImageProcessingSupported;           ///< VK_QCOM_image_processing is available.
+    bool                            qcomImageProcessing2Supported;          ///< VK_QCOM_image_processing2 (blockMatch) is available.
 } FfxmDeviceCapabilities;
 
 /// A structure encapsulating a 2-dimensional point, using 32bit unsigned integers.

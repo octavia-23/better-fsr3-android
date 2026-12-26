@@ -334,6 +334,40 @@ bool VkContext::createDevice()
         enabled.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
         caps_.displayTimingSupported = true;
     }
+#if defined(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)
+    if (hasExtension(available, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
+        enabled.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+        caps_.pushDescriptorSupported = true;
+    }
+#endif
+#if defined(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME)
+    if (hasExtension(available, VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME)) {
+        caps_.qcomImageProcessing = true;
+    }
+#endif
+#if defined(VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME)
+    if (hasExtension(available, VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME)) {
+        caps_.qcomImageProcessing2 = true;
+    }
+#endif
+#if defined(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME)
+    if (hasExtension(available, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME)) {
+        caps_.dynamicRenderingLocalRead = true;
+    }
+#endif
+    {
+        uint32_t qCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &qCount, nullptr);
+        std::vector<VkQueueFamilyProperties> qProps(qCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &qCount, qProps.data());
+        for (uint32_t qi = 0; qi < qCount; ++qi) {
+            if ((qProps[qi].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+                !(qProps[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                caps_.asyncComputeQueueAvailable = true;
+                break;
+            }
+        }
+    }
 #if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME)
     if (hasExtension(available, VK_EXT_PRESENT_TIMING_EXTENSION_NAME)) {
         enabled.push_back(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
@@ -447,6 +481,12 @@ bool VkContext::createDevice()
          caps_.presentIdSupported ? "yes" : "no",
          caps_.presentWaitSupported ? "yes" : "no",
          caps_.swapchainMaintenance1Supported ? "yes" : "no");
+    LOGI("Tier 2 caps: pushDesc=%s qcomImgProc=%s qcomImgProc2=%s localRead=%s asyncComputeQ=%s",
+         caps_.pushDescriptorSupported ? "yes" : "no",
+         caps_.qcomImageProcessing ? "yes" : "no",
+         caps_.qcomImageProcessing2 ? "yes" : "no",
+         caps_.dynamicRenderingLocalRead ? "yes" : "no",
+         caps_.asyncComputeQueueAvailable ? "yes" : "no");
     return true;
 }
 

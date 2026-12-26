@@ -33,7 +33,10 @@ typedef enum FfxmFrameInterpolationInitializationFlagBits {
     /// Current back buffer and its history use RGBA8 UNORM. Output defaults to RGBA16F.
     FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_BACKBUFFER = (1 << 2),
     /// Use an RGBA8 UNORM destination for SDR interpolation. Independent of back buffer storage.
-    FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT = (1 << 3)
+    FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT = (1 << 3),
+    /// Opt-in flag allowing callers to schedule Optical Flow / Frame Interpolation on a dedicated
+    /// async compute queue when available (default off on mobile to avoid ALU contention).
+    FFXM_FRAMEINTERPOLATION_ENABLE_ASYNC_COMPUTE = (1 << 4)
 } FfxmFrameInterpolationInitializationFlagBits;
 
 typedef enum FfxmFrameInterpolationPass {
@@ -81,6 +84,10 @@ typedef struct FfxmFrameInterpolationDispatchDescription {
     /// When supplied, FrameInterpolation binds it directly as the previous frame and skips
     /// writing to its internal history buffer (zero-copy history ping-pong).
     FfxmResource     prevHudLessColor;
+    /// Optional premultiplied RGBA UI/HUD overlay (same size as currentBackBuffer).
+    /// When supplied, it is composited strictly over the interpolated scene (`scene * (1 - a) + rgb`),
+    /// avoiding dark/translucent HUD ghosting from the fallback `max(currWithUi - currScene, 0)` delta.
+    FfxmResource     uiColor;
 } FfxmFrameInterpolationDispatchDescription;
 
 typedef struct FFXM_ALIGNAS(8) FfxmFrameInterpolationContext {

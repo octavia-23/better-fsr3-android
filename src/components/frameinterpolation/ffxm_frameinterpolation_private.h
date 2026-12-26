@@ -22,7 +22,7 @@ struct FrameInterpolationConstants {
     uint32_t uSceneChangeThreshold;
     uint32_t uSkipHistoryUpdate;
     uint32_t uExternalPrevHistory;
-    uint32_t uPadding;
+    uint32_t uUiColorValid;
 };
 
 enum FfxmFrameInterpolationHistoryFormat : uint32_t {

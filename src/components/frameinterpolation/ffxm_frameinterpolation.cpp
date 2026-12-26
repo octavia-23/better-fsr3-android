@@ -224,6 +224,16 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     }
     const bool skipInternalHistoryWrite = dispatchDescription->skipHistoryUpdate || useExternalPrevHistory;
 
+    const bool useUiColor = dispatchDescription->uiColor.resource != nullptr;
+    if (useUiColor) {
+        const auto& uiDesc = dispatchDescription->uiColor.description;
+        if (uiDesc.width != 0 || uiDesc.height != 0) {
+            FFXM_RETURN_ON_ERROR(uiDesc.width == priv->contextDescription.maxDisplaySize.width &&
+                                 uiDesc.height == priv->contextDescription.maxDisplaySize.height,
+                                 FFXM_ERROR_INVALID_ARGUMENT);
+        }
+    }
+
     constants.uHudLessValid = dispatchDescription->hudLessColor.resource ? 1u : 0u;
     constants.uSceneChangeValid = dispatchDescription->sceneChangeDetection.resource ? 1u : 0u;
     // Optical flow prepare counts changed tiles over a (displayW/32)x(displayH/32) grid.
@@ -233,7 +243,7 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     constants.uSceneChangeThreshold = std::max(4u, scdTiles * 3u / 100u);
     constants.uSkipHistoryUpdate = dispatchDescription->skipHistoryUpdate ? 1u : 0u;
     constants.uExternalPrevHistory = useExternalPrevHistory ? 1u : 0u;
-    constants.uPadding = 0u;
+    constants.uUiColorValid = useUiColor ? 1u : 0u;
 
     priv->constantBuffer.num32BitEntries = static_cast<uint32_t>(sizeof(FrameInterpolationConstants) / sizeof(uint32_t));
     std::memcpy(priv->constantBuffer.data, &constants, sizeof(FrameInterpolationConstants));
@@ -248,6 +258,7 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     FfxmResourceInternal regHudLess = {};
     FfxmResourceInternal regSceneChange = {};
     FfxmResourceInternal regExternalPrev = {};
+    FfxmResourceInternal regUiColor = {};
 
     FfxmErrorCode result = FFXM_OK;
     const auto unregisterAll = [&]() {
@@ -278,6 +289,11 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
         }
         if (result == FFXM_OK && useExternalPrevHistory) {
             result = reg(&dispatchDescription->prevHudLessColor, &regExternalPrev);
+        }
+        if (result == FFXM_OK && useUiColor) {
+            result = reg(&dispatchDescription->uiColor, &regUiColor);
+        } else {
+            regUiColor = regCurrentBackBuffer;
         }
         if (result != FFXM_OK) {
             unregisterAll();
@@ -314,6 +330,8 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
         std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[6], L"r_hud_less_color");
         jobInterp.computeJobDescriptor.srvTextures[7] = regSceneChange;
         std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[7], L"r_scene_change_detection");
+        jobInterp.computeJobDescriptor.srvTextures[8] = regUiColor;
+        std::wcscpy(jobInterp.computeJobDescriptor.srvTextureNames[8], L"r_ui_color");
 
         jobInterp.computeJobDescriptor.uavTextures[0] = regInterpolatedOutput;
         jobInterp.computeJobDescriptor.uavTextureMips[0] = 0;

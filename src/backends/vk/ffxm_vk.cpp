@@ -256,6 +256,7 @@ typedef struct BackendContext_VK {
         FfxmUInt32                descriptorSetIndex;
         FfxmUInt32                committedDescriptorSetIndex;
         VkPipelineLayout        pipelineLayout;
+        bool                    usesPushDescriptors;
 
         // Only used by graphics pipeline
         VkShaderModule          fragShaderModule;
@@ -331,11 +332,18 @@ typedef struct BackendContext_VK {
         PFN_vkCmdEndRenderPass              vkCmdEndRenderPass = 0;
         PFN_vkCmdDraw                       vkCmdDraw = 0;
         PFN_vkCmdWriteTimestamp             vkCmdWriteTimestamp = 0;
+#if defined(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)
+        PFN_vkCmdPushDescriptorSetKHR       vkCmdPushDescriptorSetKHR = 0;
+#endif
     } VkFunctionTable;
 
     VkDevice                device = nullptr;
     VkPhysicalDevice        physicalDevice = nullptr;
     bool                    computeQuadSupported = false;
+    bool                    pushDescriptorSupported = false;
+    uint32_t                maxPushDescriptors = 0;
+    bool                    qcomImageProcessingSupported = false;
+    bool                    qcomImageProcessing2Supported = false;
     VkFunctionTable         vkFunctionTable = {};
 
     FfxmGpuJobDescription*   pGpuJobs;
@@ -1628,12 +1636,49 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
         backendContext->vkFunctionTable.vkCmdEndRenderPass = (PFN_vkCmdEndRenderPass)vkDeviceContext->vkDeviceProcAddr(backendContext->device, "vkCmdEndRenderPass");
         backendContext->vkFunctionTable.vkCmdDraw = (PFN_vkCmdDraw)vkDeviceContext->vkDeviceProcAddr(backendContext->device, "vkCmdDraw");
         backendContext->vkFunctionTable.vkCmdWriteTimestamp = (PFN_vkCmdWriteTimestamp)vkDeviceContext->vkDeviceProcAddr(backendContext->device, "vkCmdWriteTimestamp");
+#if defined(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)
+        backendContext->vkFunctionTable.vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vkDeviceContext->vkDeviceProcAddr(backendContext->device, "vkCmdPushDescriptorSetKHR");
+#endif
 #endif // FFXM_VKLOADER_VOLK
 
         // enumerate all the device extensions
         backendContext->numDeviceExtensions = 0;
         vkEnumerateDeviceExtensionProperties(backendContext->physicalDevice, nullptr, &backendContext->numDeviceExtensions, nullptr);
         vkEnumerateDeviceExtensionProperties(backendContext->physicalDevice, nullptr, &backendContext->numDeviceExtensions, backendContext->extensionProperties);
+
+        // Probe optional Tier 2 device extensions (push descriptors & QCOM image processing / blockMatch).
+        backendContext->pushDescriptorSupported = false;
+        backendContext->maxPushDescriptors = 0;
+        backendContext->qcomImageProcessingSupported = false;
+        backendContext->qcomImageProcessing2Supported = false;
+        for (FfxmUInt32 extIdx = 0; extIdx < backendContext->numDeviceExtensions; ++extIdx) {
+            const char* extName = backendContext->extensionProperties[extIdx].extensionName;
+#if defined(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)
+            if (strcmp(extName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0 &&
+                backendContext->vkFunctionTable.vkCmdPushDescriptorSetKHR != nullptr) {
+                VkPhysicalDevicePushDescriptorPropertiesKHR pushProps = {};
+                pushProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR;
+                VkPhysicalDeviceProperties2 props2 = {};
+                props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                props2.pNext = &pushProps;
+                vkGetPhysicalDeviceProperties2(backendContext->physicalDevice, &props2);
+                if (pushProps.maxPushDescriptors > 0) {
+                    backendContext->pushDescriptorSupported = true;
+                    backendContext->maxPushDescriptors = pushProps.maxPushDescriptors;
+                }
+            }
+#endif
+#if defined(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME)
+            if (strcmp(extName, VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME) == 0) {
+                backendContext->qcomImageProcessingSupported = true;
+            }
+#endif
+#if defined(VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME)
+            if (strcmp(extName, VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME) == 0) {
+                backendContext->qcomImageProcessing2Supported = true;
+            }
+#endif
+        }
 
         // create a global descriptor pool to hold all descriptors we'll need
         VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {};
@@ -1788,6 +1833,9 @@ FfxmErrorCode GetDeviceCapabilitiesVK(FfxmInterface* backendInterface, FfxmDevic
     deviceCapabilities->fp16Supported = false;
     deviceCapabilities->raytracingSupported = false;
     deviceCapabilities->computeQuadSupported = backendContext->computeQuadSupported;
+    deviceCapabilities->pushDescriptorSupported = backendContext->pushDescriptorSupported;
+    deviceCapabilities->qcomImageProcessingSupported = backendContext->qcomImageProcessingSupported;
+    deviceCapabilities->qcomImageProcessing2Supported = backendContext->qcomImageProcessing2Supported;
 
     const VkFormatFeatureFlags requiredStorageAndSampled =
         VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
@@ -2904,6 +2952,20 @@ FfxmErrorCode CreateComputePipelineVK(FfxmInterface* backendInterface,
     // Create the descriptor layout
 
     FfxmUInt32 numDescriptorSets = 0;
+    FfxmUInt32 nonEmptySets = 0;
+    for (FfxmUInt32 setIndex = 0; setIndex < MAX_DESCRIPTOR_SETS; ++setIndex) {
+        if (numLayoutBindings[setIndex] != 0) nonEmptySets++;
+    }
+
+#if defined(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)
+    const bool usePushDesc = backendContext->pushDescriptorSupported &&
+                             backendContext->vkFunctionTable.vkCmdPushDescriptorSetKHR != nullptr &&
+                             nonEmptySets == 1 &&
+                             numLayoutBindings[0] <= backendContext->maxPushDescriptors;
+#else
+    const bool usePushDesc = false;
+#endif
+    pPipelineLayout->usesPushDescriptors = usePushDesc;
 
     for (FfxmUInt32 setIndex = 0; setIndex < MAX_DESCRIPTOR_SETS; ++setIndex)
     {
@@ -2911,6 +2973,11 @@ FfxmErrorCode CreateComputePipelineVK(FfxmInterface* backendInterface,
         {
             VkDescriptorSetLayoutCreateInfo layoutInfo = {};
             layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+#if defined(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)
+            if (usePushDesc && setIndex == 0) {
+                layoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            }
+#endif
             layoutInfo.bindingCount = numLayoutBindings[setIndex];
             layoutInfo.pBindings = layoutBindings[setIndex];
 
@@ -2922,18 +2989,20 @@ FfxmErrorCode CreateComputePipelineVK(FfxmInterface* backendInterface,
         }
     }
 
-    // allocate descriptor sets
+    // allocate descriptor sets (skipped when push descriptors are active for set 0)
     pPipelineLayout->descriptorSetIndex = 0;
     pPipelineLayout->committedDescriptorSetIndex = 0;
-    for (FfxmUInt32 i = 0; i < FFXM_MAX_QUEUED_FRAMES; i++)
-    {
-        VkDescriptorSetAllocateInfo allocateInfo = {};
-        allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        allocateInfo.descriptorPool = backendContext->descriptorPool;
-        allocateInfo.descriptorSetCount = numDescriptorSets;
-        allocateInfo.pSetLayouts = pPipelineLayout->descriptorSetLayout;
+    if (!usePushDesc) {
+        for (FfxmUInt32 i = 0; i < FFXM_MAX_QUEUED_FRAMES; i++)
+        {
+            VkDescriptorSetAllocateInfo allocateInfo = {};
+            allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            allocateInfo.descriptorPool = backendContext->descriptorPool;
+            allocateInfo.descriptorSetCount = numDescriptorSets;
+            allocateInfo.pSetLayouts = pPipelineLayout->descriptorSetLayout;
 
-        backendContext->vkFunctionTable.vkAllocateDescriptorSets(backendContext->device, &allocateInfo, pPipelineLayout->descriptorSets[i]);
+            backendContext->vkFunctionTable.vkAllocateDescriptorSets(backendContext->device, &allocateInfo, pPipelineLayout->descriptorSets[i]);
+        }
     }
 
     // create the pipeline layout
@@ -4113,14 +4182,24 @@ static FfxmErrorCode executeGpuJobCompute(BackendContext_VK* backendContext, Ffx
     // insert all the barriers
     flushBarriers(backendContext, vkCommandBuffer);
 
-    // update all uavs and srvs
-    backendContext->vkFunctionTable.vkUpdateDescriptorSets(backendContext->device, descriptorWriteIndex, writeDescriptorSets, 0, nullptr);
-
     // bind pipeline
     backendContext->vkFunctionTable.vkCmdBindPipeline(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, reinterpret_cast<VkPipeline>(job->computeJobDescriptor.pipeline.pipeline));
 
-    // bind descriptor sets
-    backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, 0, job->computeJobDescriptor.pipeline.descriptorSetCount, pipelineLayout->descriptorSets[pipelineLayout->descriptorSetIndex], 0, nullptr);
+#if defined(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)
+    if (pipelineLayout->usesPushDescriptors && backendContext->vkFunctionTable.vkCmdPushDescriptorSetKHR) {
+        // Push descriptors directly into the command buffer (zero vkUpdateDescriptorSets / pool churn).
+        backendContext->vkFunctionTable.vkCmdPushDescriptorSetKHR(
+            vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout,
+            0, descriptorWriteIndex, writeDescriptorSets);
+    } else
+#endif
+    {
+        // update all uavs and srvs
+        backendContext->vkFunctionTable.vkUpdateDescriptorSets(backendContext->device, descriptorWriteIndex, writeDescriptorSets, 0, nullptr);
+
+        // bind descriptor sets
+        backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, 0, job->computeJobDescriptor.pipeline.descriptorSetCount, pipelineLayout->descriptorSets[pipelineLayout->descriptorSetIndex], 0, nullptr);
+    }
 
     // Dispatch (or dispatch indirect)
     if (job->computeJobDescriptor.pipeline.cmdSignature)
