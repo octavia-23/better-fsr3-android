@@ -30,6 +30,10 @@ struct DeviceCapabilities {
     bool     storageFormatsSupported    = false;  // R32F, RG16F, R32U, RGBA16F, R8
     bool     sampledFormatsSupported    = false;  // RGBA16F, D32F, RG16F
     bool     displayTimingSupported     = false;  // VK_GOOGLE_display_timing (optional)
+    bool     presentIdSupported         = false;  // VK_KHR_present_id (optional)
+    bool     presentWaitSupported       = false;  // VK_KHR_present_wait (optional)
+    bool     swapchainMaintenance1Supported = false; // VK_EXT_swapchain_maintenance1 (optional)
+    bool     presentTimingSupported     = false;  // VK_EXT_present_timing (optional)
 
     bool sufficientForArmAsr() const {
         return spirv14 && shaderFloat16 && storage16bit &&
@@ -153,6 +157,13 @@ public:
     uint64_t queryRefreshPeriodNs() const;
     uint64_t queryLastPresentTimestampNs() const;
 
+    // Optional VK_KHR_present_wait helper (returns false when unavailable or wait fails).
+    bool waitForPresent(uint64_t presentId, uint64_t timeoutNs) const;
+
+    // Android API 30+ explicit layer frame rate vote (e.g. 120.0f for HyperOS SurfaceFlinger).
+    // compatibility: 0 = DEFAULT, 1 = FIXED_SOURCE. Safe no-op returning false on API < 30 or non-Android.
+    static bool setWindowFrameRate(ANativeWindow* window, float frameRate, int8_t compatibility = 1);
+
 private:
     bool createInstance();
     bool createSurface(ANativeWindow* window);
@@ -185,6 +196,9 @@ private:
     VkFence         inFlightFences_[kFramesInFlight] = {};
     PFN_vkGetRefreshCycleDurationGOOGLE vkGetRefreshCycleDurationGOOGLE_ = nullptr;
     PFN_vkGetPastPresentationTimingGOOGLE vkGetPastPresentationTimingGOOGLE_ = nullptr;
+#if defined(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)
+    PFN_vkWaitForPresentKHR vkWaitForPresentKHR_ = nullptr;
+#endif
 
     VkQueryPool     queryPools_[kFramesInFlight] = {};
     uint32_t        timestampValidBits_ = 0;

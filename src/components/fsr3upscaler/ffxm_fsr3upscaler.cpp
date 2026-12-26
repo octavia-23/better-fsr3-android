@@ -67,6 +67,7 @@ static const ResourceBinding srvTextureBindingTable[] =
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_MOTION_VECTORS,                   L"r_dilated_motion_vectors" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_DEPTH,                            L"r_dilated_depth" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR,                  L"r_internal_upscaled_color" },
+    { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK,                   L"r_internal_upscaled_lock" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_ACCUMULATION,                             L"r_accumulation" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_LUMA_HISTORY,                             L"r_luma_history" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_RCAS_INPUT,                               L"r_rcas_input" },
@@ -88,6 +89,7 @@ static const ResourceBinding uavTextureBindingTable[] =
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_MOTION_VECTORS,                   L"rw_dilated_motion_vectors" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_DEPTH,                            L"rw_dilated_depth" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR,                  L"rw_internal_upscaled_color" },
+    { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK,                   L"rw_internal_upscaled_lock" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_ACCUMULATION,                             L"rw_accumulation" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_LUMA_HISTORY,                             L"rw_luma_history" },
     { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_UPSCALED_OUTPUT,                          L"rw_upscaled_output" },
@@ -529,7 +531,13 @@ FfxmErrorCode fsr3UpscalerCreate(
         contextDescription->maxRenderSize.height / 2
     };
 
-    // The complete 19 internal surfaces specified by upstream FSR 3.1.4
+    context->useCompactHistory = context->deviceCapabilities.r11g11b10StorageSupported;
+    const FfxmSurfaceFormat internalUpscaledColorFormat = context->useCompactHistory
+        ? FFXM_SURFACE_FORMAT_R11G11B10_FLOAT
+        : FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+
+    // 20 internal surfaces (legacy SHADING_CHANGE removed after Phase 3 fusion;
+    // INTERNAL_UPSCALED_LOCK_1/2 split lock out of RGBA16F history for -37.5% Accumulate BW).
     const FfxmInternalResourceDescription internalSurfaceDesc[FFXM_FSR3UPSCALER_INTERNAL_SURFACE_COUNT] = {
         // 1. Accumulation 1
         {
@@ -601,21 +609,7 @@ FfxmErrorCode fsr3UpscalerCreate(
             0,
             nullptr
         },
-        // 6. Shading Change (Aliasable)
-        {
-            FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_SHADING_CHANGE,
-            L"FSR3UPSCALER_ShadingChange",
-            FFXM_RESOURCE_TYPE_TEXTURE2D,
-            static_cast<FfxmResourceUsage>(FFXM_RESOURCE_USAGE_RENDERTARGET | FFXM_RESOURCE_USAGE_UAV),
-            FFXM_SURFACE_FORMAT_R8_UNORM,
-            maxRenderSizeDiv2.width,
-            maxRenderSizeDiv2.height,
-            1,
-            FFXM_RESOURCE_FLAGS_ALIASABLE,
-            0,
-            nullptr
-        },
-        // 7. New Locks (Aliasable)
+        // 6. New Locks (Aliasable)
         {
             FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_NEW_LOCKS,
             L"FSR3UPSCALER_NewLocks",
@@ -629,13 +623,13 @@ FfxmErrorCode fsr3UpscalerCreate(
             0,
             nullptr
         },
-        // 8. Internal Upscaled Color 1
+        // 7. Internal Upscaled Color 1 (B10G11R11 when supported, RGBA16F fallback)
         {
             FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR_1,
             L"FSR3UPSCALER_InternalUpscaled1",
             FFXM_RESOURCE_TYPE_TEXTURE2D,
             static_cast<FfxmResourceUsage>(FFXM_RESOURCE_USAGE_RENDERTARGET | FFXM_RESOURCE_USAGE_UAV),
-            FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+            internalUpscaledColorFormat,
             contextDescription->maxUpscaleSize.width,
             contextDescription->maxUpscaleSize.height,
             1,
@@ -643,15 +637,43 @@ FfxmErrorCode fsr3UpscalerCreate(
             0,
             nullptr
         },
-        // 9. Internal Upscaled Color 2
+        // 8. Internal Upscaled Color 2 (B10G11R11 when supported, RGBA16F fallback)
         {
             FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR_2,
             L"FSR3UPSCALER_InternalUpscaled2",
             FFXM_RESOURCE_TYPE_TEXTURE2D,
             static_cast<FfxmResourceUsage>(FFXM_RESOURCE_USAGE_RENDERTARGET | FFXM_RESOURCE_USAGE_UAV),
-            FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+            internalUpscaledColorFormat,
             contextDescription->maxUpscaleSize.width,
             contextDescription->maxUpscaleSize.height,
+            1,
+            FFXM_RESOURCE_FLAGS_NONE,
+            0,
+            nullptr
+        },
+        // 9. Internal Upscaled Lock 1 (paired with B10G11R11 history; unused in RGBA16F fallback)
+        {
+            FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK_1,
+            L"FSR3UPSCALER_InternalUpscaledLock1",
+            FFXM_RESOURCE_TYPE_TEXTURE2D,
+            FFXM_RESOURCE_USAGE_UAV,
+            FFXM_SURFACE_FORMAT_R8_UNORM,
+            context->useCompactHistory ? contextDescription->maxUpscaleSize.width : 1u,
+            context->useCompactHistory ? contextDescription->maxUpscaleSize.height : 1u,
+            1,
+            FFXM_RESOURCE_FLAGS_NONE,
+            0,
+            nullptr
+        },
+        // 10. Internal Upscaled Lock 2
+        {
+            FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK_2,
+            L"FSR3UPSCALER_InternalUpscaledLock2",
+            FFXM_RESOURCE_TYPE_TEXTURE2D,
+            FFXM_RESOURCE_USAGE_UAV,
+            FFXM_SURFACE_FORMAT_R8_UNORM,
+            context->useCompactHistory ? contextDescription->maxUpscaleSize.width : 1u,
+            context->useCompactHistory ? contextDescription->maxUpscaleSize.height : 1u,
             1,
             FFXM_RESOURCE_FLAGS_NONE,
             0,
@@ -955,31 +977,8 @@ FfxmErrorCode fsr3UpscalerCreate(
         return pipelineErr;
     }
 
-    // Create compute pipeline for Compute Shading Change pass
-    wcscpy(pipelineDescription.name, L"FSR3-SHADING-CHANGE");
-    pipelineErr = context->contextDescription.backendInterface.fpCreateComputePipeline(
-        &context->contextDescription.backendInterface,
-        FFXM_EFFECT_FSR3UPSCALER,
-        FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE,
-        qualityPreset,
-        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_SHADING_CHANGE, supportedFP16, canForceWave64, useLut),
-        &pipelineDescription,
-        context->effectContextId,
-        &context->pipelineShadingChange);
-    if (pipelineErr != FFXM_OK) {
-#if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_ERROR, "ArmASR", "Compute pipeline creation failed for SHADING_CHANGE: err 0x%08X", (unsigned)pipelineErr);
-#endif
-        return pipelineErr;
-    }
-
-    pipelineErr = patchResourceBindings(&context->pipelineShadingChange);
-    if (pipelineErr != FFXM_OK) {
-#if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_ERROR, "ArmASR", "Patch resource bindings failed for SHADING_CHANGE: err 0x%08X", (unsigned)pipelineErr);
-#endif
-        return pipelineErr;
-    }
+    // Note: Legacy standalone SHADING_CHANGE pass was fused into PrepareReactivity in Phase 3
+    // and is no longer compiled or allocated.
 
     // Create compute pipeline for Prepare Reactivity pass
     wcscpy(pipelineDescription.name, L"FSR3-PREPARE-REACTIVITY");
@@ -1034,13 +1033,14 @@ FfxmErrorCode fsr3UpscalerCreate(
     }
 
     // Create compute pipeline for Accumulate pass
+    const uint32_t compactHistoryPerm = context->useCompactHistory ? FSR3UPSCALER_SHADER_PERMUTATION_COMPACT_HISTORY : 0u;
     wcscpy(pipelineDescription.name, L"FSR3-ACCUMULATE");
     pipelineErr = context->contextDescription.backendInterface.fpCreateComputePipeline(
         &context->contextDescription.backendInterface,
         FFXM_EFFECT_FSR3UPSCALER,
         FFXM_FSR3UPSCALER_PASS_ACCUMULATE,
         qualityPreset,
-        getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_ACCUMULATE, supportedFP16, canForceWave64, /*useLut=*/true),
+        compactHistoryPerm | getPipelinePermutationFlags(contextDescription->qualityMode, contextDescription->flags, FFXM_FSR3UPSCALER_PASS_ACCUMULATE, supportedFP16, canForceWave64, /*useLut=*/true),
         &pipelineDescription,
         context->effectContextId,
         &context->pipelineAccumulate);
@@ -1091,7 +1091,7 @@ FfxmErrorCode fsr3UpscalerCreate(
         return err;
     };
 
-    const uint32_t baseFlags = getPipelinePermutationFlags(
+    const uint32_t baseFlags = compactHistoryPerm | getPipelinePermutationFlags(
         contextDescription->qualityMode, contextDescription->flags,
         FFXM_FSR3UPSCALER_PASS_ACCUMULATE_SHARPEN, supportedFP16, canForceWave64, /*useLut=*/true);
     pipelineErr = createOptionalPipeline(
@@ -1552,6 +1552,18 @@ FFXM_API FfxmErrorCode ffxmFsr3UpscalerContextDispatch(
         contextPrivate->uavResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR] =
             contextPrivate->uavResources[currentUpscaledColorResourceIndex];
 
+        const uint32_t currentUpscaledLockResourceIndex = isOddFrame
+            ? FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK_2
+            : FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK_1;
+        const uint32_t previousUpscaledLockResourceIndex = isOddFrame
+            ? FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK_1
+            : FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK_2;
+
+        contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK] =
+            contextPrivate->srvResources[previousUpscaledLockResourceIndex];
+        contextPrivate->uavResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK] =
+            contextPrivate->uavResources[currentUpscaledLockResourceIndex];
+
         // Aliasable intermediate surface routing:
         // Farthest depth and LumaInstability both alias INTERMEDIATE_FP16x1 safely without lifetime overlap
         contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_FARTHEST_DEPTH] =
@@ -1632,6 +1644,21 @@ FFXM_API FfxmErrorCode ffxmFsr3UpscalerContextDispatch(
                 clearUpscaled2Job.clearJobDescriptor.target = contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR_2];
                 dispatchResult = contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(
                     &contextPrivate->contextDescription.backendInterface, &clearUpscaled2Job);
+            }
+
+            // Clear Internal Upscaled Lock 1/2 to 0.0f when compact split history is active
+            if (dispatchResult == FFXM_OK && contextPrivate->useCompactHistory) {
+                FfxmGpuJobDescription clearLockJob = { FFXM_GPU_JOB_CLEAR_FLOAT };
+                const float clearZero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                memcpy(clearLockJob.clearJobDescriptor.color, clearZero, 4 * sizeof(float));
+                clearLockJob.clearJobDescriptor.target = contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK_1];
+                dispatchResult = contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(
+                    &contextPrivate->contextDescription.backendInterface, &clearLockJob);
+                if (dispatchResult == FFXM_OK) {
+                    clearLockJob.clearJobDescriptor.target = contextPrivate->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK_2];
+                    dispatchResult = contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(
+                        &contextPrivate->contextDescription.backendInterface, &clearLockJob);
+                }
             }
 
             // Clear New Locks to 0.0f

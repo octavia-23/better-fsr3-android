@@ -17,6 +17,11 @@ struct OpticalflowConstants {
     uint32_t padding;
 };
 
+enum FfxmOpticalflowPermutationBits : uint32_t {
+    FFXM_OF_PERM_RG8_PYRAMID = (1u << 0),
+    FFXM_OF_PERM_HDR         = (1u << 1),
+};
+
 struct FfxmOpticalflowContext_Private {
     FfxmInterface                      backendInterface;
     FfxmOpticalflowContextDescription  contextDescription;
@@ -24,8 +29,13 @@ struct FfxmOpticalflowContext_Private {
     uint32_t                           frameIndex;
     uint32_t                           quarterWidth;
     uint32_t                           quarterHeight;
+    uint32_t                           historyIndex;
+    bool                               useRg8Pyramid;
     bool                               firstExecution;
-    FfxmResourceInternal               opticalFlowPyramid;
+    // Ping-pong pyramids: [1 - historyIndex] receives this frame (writeonly), [historyIndex] supplies prev luma SRV.
+    FfxmResourceInternal               opticalFlowPyramid[2];
+    // Ping-pong 1/4-res optical flow vectors for EPZS-lite temporal predictor.
+    FfxmResourceInternal               prevOpticalFlow[2];
     FfxmResourceInternal               sceneChangeHist;
     FfxmPipelineState                  pipelinePrepare;
     FfxmPipelineState                  pipelineSearch;

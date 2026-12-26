@@ -56,6 +56,7 @@ static PFN_vkGetDeviceProcAddr s_pfnRealGetDeviceProcAddr = nullptr;
 static PFN_vkGetPhysicalDeviceProperties2 s_pfnRealGetPhysicalDeviceProperties2 = nullptr;
 static PFN_vkGetPhysicalDeviceFeatures2 s_pfnRealGetPhysicalDeviceFeatures2 = nullptr;
 static PFN_vkGetPhysicalDeviceMemoryProperties s_pfnRealGetPhysicalDeviceMemoryProperties = nullptr;
+static PFN_vkGetPhysicalDeviceFormatProperties s_pfnRealGetPhysicalDeviceFormatProperties = nullptr;
 
 static PFN_vkCreateInstance s_pfnCreateInstance = nullptr;
 static PFN_vkDestroyInstance s_pfnDestroyInstance = nullptr;
@@ -162,6 +163,20 @@ extern "C" {
 #endif
         (void)physicalDevice;
         (void)pMemoryProperties;
+    }
+
+    VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
+        VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties* pFormatProperties)
+    {
+#if defined(FFXM_TEST_DYNAMIC_VK)
+        if (s_pfnRealGetPhysicalDeviceFormatProperties) {
+            s_pfnRealGetPhysicalDeviceFormatProperties(physicalDevice, format, pFormatProperties);
+            return;
+        }
+#endif
+        (void)physicalDevice;
+        (void)format;
+        if (pFormatProperties) *pFormatProperties = {};
     }
 
     VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(
@@ -594,6 +609,7 @@ int main(int argc, char** argv)
     s_pfnRealGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)testVkSym(hVk, "vkGetPhysicalDeviceProperties2");
     s_pfnRealGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)testVkSym(hVk, "vkGetPhysicalDeviceFeatures2");
     s_pfnRealGetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)testVkSym(hVk, "vkGetPhysicalDeviceMemoryProperties");
+    s_pfnRealGetPhysicalDeviceFormatProperties = (PFN_vkGetPhysicalDeviceFormatProperties)testVkSym(hVk, "vkGetPhysicalDeviceFormatProperties");
 
     s_pfnCreateInstance = (PFN_vkCreateInstance)testVkSym(hVk, "vkCreateInstance");
     s_pfnDestroyInstance = (PFN_vkDestroyInstance)testVkSym(hVk, "vkDestroyInstance");

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "ffxm_opticalflow_shaderblobs.h"
+#include "opticalflow/ffxm_opticalflow_private.h"
 #include "host/ffxm_util.h"
 #include <ffxm_opticalflow_prepare_pass_permutations.h>
 #include <ffxm_opticalflow_search_pass_permutations.h>
@@ -12,8 +13,10 @@ namespace arm
 
 static FfxmShaderBlob opticalflowGetPreparePassPermutationBlobByIndex(uint32_t permutationOptions)
 {
-    (void)permutationOptions;
-    const int32_t tableIndex = g_ffxm_opticalflow_prepare_pass_IndirectionTable[0];
+    ffxm_opticalflow_prepare_pass_PermutationKey key = {};
+    key.FFXM_OF_RG8_PYRAMID = (permutationOptions & FFXM_OF_PERM_RG8_PYRAMID) != 0;
+    key.FFXM_OF_HDR         = (permutationOptions & FFXM_OF_PERM_HDR) != 0;
+    const int32_t tableIndex = g_ffxm_opticalflow_prepare_pass_IndirectionTable[key.index];
     return POPULATE_SHADER_BLOB_FFX(g_ffxm_opticalflow_prepare_pass_PermutationInfo, tableIndex);
 }
 

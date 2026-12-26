@@ -6,14 +6,21 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_samplerless_texture_functions : require
 
-layout (set = 0, binding = 0) uniform texture2D r_input_color;
-layout (set = 0, binding = 1, rg16f) uniform image2D rw_optical_flow_pyramid_mip0;
-layout (set = 0, binding = 2, rg16f) uniform writeonly image2D rw_optical_flow_pyramid_mip1;
-layout (set = 0, binding = 3, rg16f) uniform writeonly image2D rw_optical_flow_pyramid_mip2;
-layout (set = 0, binding = 4, rg16f) uniform writeonly image2D rw_optical_flow_pyramid_mip3;
-layout (set = 0, binding = 5, r32ui) uniform uimage2D rw_scene_change_detection;
+#if FFXM_OF_RG8_PYRAMID
+#define OF_PYR_FMT rg8
+#else
+#define OF_PYR_FMT rg16f
+#endif
 
-layout (set = 0, binding = 6, std140) uniform cbOpticalFlow_t {
+layout (set = 0, binding = 0) uniform texture2D r_input_color;
+layout (set = 0, binding = 1) uniform texture2D r_prev_optical_flow_pyramid;
+layout (set = 0, binding = 2, OF_PYR_FMT) uniform writeonly image2D rw_optical_flow_pyramid_mip0;
+layout (set = 0, binding = 3, OF_PYR_FMT) uniform writeonly image2D rw_optical_flow_pyramid_mip1;
+layout (set = 0, binding = 4, OF_PYR_FMT) uniform writeonly image2D rw_optical_flow_pyramid_mip2;
+layout (set = 0, binding = 5, OF_PYR_FMT) uniform writeonly image2D rw_optical_flow_pyramid_mip3;
+layout (set = 0, binding = 6, r32ui) uniform uimage2D rw_scene_change_detection;
+
+layout (set = 0, binding = 7, std140) uniform cbOpticalFlow_t {
     ivec2 iResolution;
     vec2  fInvResolution;
     uint  uFrameIndex;
@@ -48,7 +55,17 @@ float sampleBox4x4Luma(vec2 uv, vec2 quarterTexelOffset)
     vec3 c2 = textureLod(sampler2D(r_input_color, s_LinearClamp), uv + vec2(-quarterTexelOffset.x,  quarterTexelOffset.y), 0.0).rgb;
     vec3 c3 = textureLod(sampler2D(r_input_color, s_LinearClamp), uv + vec2( quarterTexelOffset.x,  quarterTexelOffset.y), 0.0).rgb;
     vec3 avgRgb = 0.25 * (c0 + c1 + c2 + c3);
-    return dot(avgRgb, vec3(0.2126, 0.7152, 0.0722));
+    float luma = dot(avgRgb, vec3(0.2126, 0.7152, 0.0722));
+#if FFXM_OF_RG8_PYRAMID
+#if FFXM_OF_HDR
+    // Reinhard-like compression preserves highlight & shadow contrast inside UNORM8.
+    return luma / (1.0 + max(luma, 0.0));
+#else
+    return clamp(luma, 0.0, 1.0);
+#endif
+#else
+    return luma;
+#endif
 }
 
 void main()
@@ -60,7 +77,8 @@ void main()
     if (pos.x < cbOpticalFlow.iResolution.x && pos.y < cbOpticalFlow.iResolution.y) {
         vec2 uv = (vec2(pos) + 0.5) * cbOpticalFlow.fInvResolution;
         float currLuma = sampleBox4x4Luma(uv, 0.25 * cbOpticalFlow.fInvResolution);
-        float prevLuma = (cbOpticalFlow.uReset != 0u) ? currLuma : imageLoad(rw_optical_flow_pyramid_mip0, pos).r;
+        // Read previous luma via SRV ping-pong instead of read-write imageLoad on mip0.
+        float prevLuma = (cbOpticalFlow.uReset != 0u) ? currLuma : texelFetch(r_prev_optical_flow_pyramid, pos, 0).r;
         lumaPair = vec2(currLuma, prevLuma);
         imageStore(rw_optical_flow_pyramid_mip0, pos, vec4(lumaPair, 0.0, 0.0));
     }

@@ -108,7 +108,8 @@
         {"define": "FFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING"},
         {"define": "FFX_FSR3UPSCALER_OPTION_SHADER_OPT_BALANCED"},
         {"define": "FFX_FSR3UPSCALER_OPTION_SHADER_OPT_PERFORMANCE"},
-        {"define": "FFX_FSR3UPSCALER_OPTION_SHADER_OPT_ULTRA_PERFORMANCE"}
+        {"define": "FFX_FSR3UPSCALER_OPTION_SHADER_OPT_ULTRA_PERFORMANCE"},
+        {"define": "FFX_FSR3UPSCALER_OPTION_COMPACT_HISTORY"}
       ],
       "fp16": true
     },
@@ -158,7 +159,10 @@
       "name": "ffxm_opticalflow_prepare_pass",
       "source": "src/backends/vk/shaders/opticalflow/ffx_opticalflow_prepare_pass.glsl",
       "includes": ["include/gpu"],
-      "axes": [],
+      "axes": [
+        {"define": "FFXM_OF_RG8_PYRAMID"},
+        {"define": "FFXM_OF_HDR"}
+      ],
       "fp16": false
     },
     {
@@ -173,7 +177,9 @@
       "source": "src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_pass.glsl",
       "includes": ["include/gpu"],
       "axes": [
-        {"define": "FFXM_FI_RGBA8_OUTPUT"}
+        {"define": "FFXM_FI_RGBA8_OUTPUT"},
+        {"define": "FFXM_FI_HISTORY_RGBA8"},
+        {"define": "FFXM_FI_HISTORY_R11G11B10F"}
       ],
       "fp32_fallback": true
     }

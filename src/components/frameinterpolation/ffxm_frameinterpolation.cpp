@@ -60,13 +60,30 @@ FfxmErrorCode ffxmFrameInterpolationContextCreate(
         return FFXM_ERROR_UNSUPPORTED_DEVICE;
     }
 
-    // 3. Allocate ping-pong history resources with transactional rollback.
-    //    These hold cross-frame history and must NOT be marked ALIASABLE.
+    // 3. Allocate compact ping-pong history resources with transactional rollback.
+    //    History holds HUD-less scene color (alpha channel is never read), so SDR paths
+    //    use RGBA8_UNORM and HDR paths use B10G11R11_UFLOAT_PACK32 when storage-supported
+    //    (50% bandwidth savings vs RGBA16F), falling back to RGBA16F otherwise.
+    FfxmSurfaceFormat historySurfaceFormat = FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+    uint32_t fiPermFlags = (contextDescription->flags & FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT)
+        ? FFXM_FI_PERM_RGBA8_OUTPUT : 0u;
+    if (contextDescription->flags & (FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT | FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_BACKBUFFER)) {
+        historySurfaceFormat = FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM;
+        priv->historyFormat = FFXM_FI_HISTORY_FORMAT_RGBA8;
+        fiPermFlags |= FFXM_FI_PERM_HISTORY_RGBA8;
+    } else if (caps.r11g11b10StorageSupported) {
+        historySurfaceFormat = FFXM_SURFACE_FORMAT_R11G11B10_FLOAT;
+        priv->historyFormat = FFXM_FI_HISTORY_FORMAT_R11G11B10F;
+        fiPermFlags |= FFXM_FI_PERM_HISTORY_R11G11B10F;
+    } else {
+        priv->historyFormat = FFXM_FI_HISTORY_FORMAT_RGBA16F;
+    }
+
     if (priv->backendInterface.fpCreateResource) {
         FfxmCreateResourceDescription resDesc = {};
         resDesc.heapType = FFXM_HEAP_TYPE_DEFAULT;
         resDesc.resourceDescription.type = FFXM_RESOURCE_TYPE_TEXTURE2D;
-        resDesc.resourceDescription.format = FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+        resDesc.resourceDescription.format = historySurfaceFormat;
         resDesc.resourceDescription.width = contextDescription->maxDisplaySize.width;
         resDesc.resourceDescription.height = contextDescription->maxDisplaySize.height;
         resDesc.resourceDescription.depth = 1;
@@ -109,7 +126,7 @@ FfxmErrorCode ffxmFrameInterpolationContextCreate(
             FFXM_EFFECT_FRAMEINTERPOLATION,
             FFXM_FRAMEINTERPOLATION_PASS_INTERPOLATE,
             0,
-            contextDescription->flags & FFXM_FRAMEINTERPOLATION_ENABLE_RGBA8_OUTPUT,
+            fiPermFlags,
             &pipelineDescription,
             priv->effectContextId,
             &priv->pipelineInterpolate);
@@ -194,6 +211,19 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
         constants.fDepthThreshold = 0.05f;
     }
 
+    const bool useExternalPrevHistory = dispatchDescription->prevHudLessColor.resource != nullptr;
+    if (useExternalPrevHistory) {
+        const auto& prevDesc = dispatchDescription->prevHudLessColor.description;
+        FFXM_RETURN_ON_ERROR(prevDesc.format == (rgba8 ? FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM : FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT)
+                             || (!rgba8 && prevDesc.format == FFXM_SURFACE_FORMAT_UNKNOWN), FFXM_ERROR_INVALID_ARGUMENT);
+        if (prevDesc.width != 0 || prevDesc.height != 0) {
+            FFXM_RETURN_ON_ERROR(prevDesc.width == priv->contextDescription.maxDisplaySize.width &&
+                                 prevDesc.height == priv->contextDescription.maxDisplaySize.height,
+                                 FFXM_ERROR_INVALID_ARGUMENT);
+        }
+    }
+    const bool skipInternalHistoryWrite = dispatchDescription->skipHistoryUpdate || useExternalPrevHistory;
+
     constants.uHudLessValid = dispatchDescription->hudLessColor.resource ? 1u : 0u;
     constants.uSceneChangeValid = dispatchDescription->sceneChangeDetection.resource ? 1u : 0u;
     // Optical flow prepare counts changed tiles over a (displayW/32)x(displayH/32) grid.
@@ -202,6 +232,8 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
         ((priv->contextDescription.maxDisplaySize.height + 31) / 32));
     constants.uSceneChangeThreshold = std::max(4u, scdTiles * 3u / 100u);
     constants.uSkipHistoryUpdate = dispatchDescription->skipHistoryUpdate ? 1u : 0u;
+    constants.uExternalPrevHistory = useExternalPrevHistory ? 1u : 0u;
+    constants.uPadding = 0u;
 
     priv->constantBuffer.num32BitEntries = static_cast<uint32_t>(sizeof(FrameInterpolationConstants) / sizeof(uint32_t));
     std::memcpy(priv->constantBuffer.data, &constants, sizeof(FrameInterpolationConstants));
@@ -215,6 +247,7 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     FfxmResourceInternal regPrevDepth = {};
     FfxmResourceInternal regHudLess = {};
     FfxmResourceInternal regSceneChange = {};
+    FfxmResourceInternal regExternalPrev = {};
 
     FfxmErrorCode result = FFXM_OK;
     const auto unregisterAll = [&]() {
@@ -243,6 +276,9 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
         if (result == FFXM_OK && dispatchDescription->sceneChangeDetection.resource) {
             result = reg(&dispatchDescription->sceneChangeDetection, &regSceneChange);
         }
+        if (result == FFXM_OK && useExternalPrevHistory) {
+            result = reg(&dispatchDescription->prevHudLessColor, &regExternalPrev);
+        }
         if (result != FFXM_OK) {
             unregisterAll();
             return result;
@@ -251,7 +287,7 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
 
     const uint32_t dispatchX = (priv->contextDescription.maxDisplaySize.width + 7) / 8;
     const uint32_t dispatchY = (priv->contextDescription.maxDisplaySize.height + 7) / 8;
-    const FfxmResourceInternal prevHistory = priv->historyColor[priv->historyIndex];
+    const FfxmResourceInternal prevHistory = useExternalPrevHistory ? regExternalPrev : priv->historyColor[priv->historyIndex];
     const FfxmResourceInternal currHistory = priv->historyColor[1 - priv->historyIndex];
 
     if (result == FFXM_OK && priv->backendInterface.fpScheduleGpuJob) {
@@ -300,8 +336,10 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     if (result != FFXM_OK) return result;
 
     // Commit frame progression only after the dispatch completes cleanly and history was updated.
-    if (!dispatchDescription->skipHistoryUpdate) {
+    if (!skipInternalHistoryWrite) {
         priv->historyIndex = 1 - priv->historyIndex;
+    }
+    if (!dispatchDescription->skipHistoryUpdate) {
         priv->frameIndex++;
         priv->firstExecution = false;
     }

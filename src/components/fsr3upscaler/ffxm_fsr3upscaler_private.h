@@ -27,7 +27,8 @@ namespace arm
 {
 
 /// Number of internal GPU surfaces managed by FSR 3.1.4 upscaler.
-#define FFXM_FSR3UPSCALER_INTERNAL_SURFACE_COUNT 19
+/// (Legacy SHADING_CHANGE removed after Phase 3 fusion; INTERNAL_UPSCALED_LOCK_1/2 added for B10G11R11 compact history.)
+#define FFXM_FSR3UPSCALER_INTERNAL_SURFACE_COUNT 20
 
 /// An enumeration of all the permutations that can be passed to the FSR3 Upscaler algorithm.
 ///
@@ -51,6 +52,7 @@ typedef enum Fsr3UpscalerShaderPermutationOptions
     FSR3UPSCALER_SHADER_PERMUTATION_APPLY_PERFORMANCE_OPT       = (1 << 9),  ///< Apply optimizations used by "Performance" preset
     FSR3UPSCALER_SHADER_PERMUTATION_APPLY_ULTRA_PERFORMANCE_OPT = (1 << 10), ///< Apply optimizations used by "Ultra Performance" preset
     FSR3UPSCALER_SHADER_PERMUTATION_SPD_QUADS                   = (1 << 11),
+    FSR3UPSCALER_SHADER_PERMUTATION_COMPACT_HISTORY             = (1 << 12), ///< Split B10G11R11 color + R8 lock history (-37.5% BW)
 } Fsr3UpscalerShaderPermutationOptions;
 
 // Constants for FSR3 Upscaler dispatches. Must be kept in sync with cbFSR3Upscaler in shaders.
@@ -138,6 +140,7 @@ typedef struct FfxmFsr3UpscalerContext_Private {
     FfxmResourceInternal                uavResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_COUNT];
     FfxmResourceInternal                rtResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_COUNT];
     bool                                firstExecution;
+    bool                                useCompactHistory;
     uint32_t                            resourceFrameIndex;
     float                               previousJitterOffset[2];
     float                               preExposure;

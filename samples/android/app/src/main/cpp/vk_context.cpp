@@ -5,6 +5,7 @@
 
 #if defined(__ANDROID__)
 #include <android/native_window.h>
+#include <dlfcn.h>
 #endif
 #include <vulkan/vulkan_android.h>
 
@@ -333,9 +334,64 @@ bool VkContext::createDevice()
         enabled.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
         caps_.displayTimingSupported = true;
     }
+#if defined(VK_EXT_PRESENT_TIMING_EXTENSION_NAME)
+    if (hasExtension(available, VK_EXT_PRESENT_TIMING_EXTENSION_NAME)) {
+        enabled.push_back(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+        caps_.presentTimingSupported = true;
+    }
+#endif
+
+    // Probe optional WSI pacing & maintenance features via pNext chain.
+    void* extFeatureChain = nullptr;
+#if defined(VK_KHR_PRESENT_ID_EXTENSION_NAME)
+    VkPhysicalDevicePresentIdFeaturesKHR presentIdQuery = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    if (hasExtension(available, VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 probe = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        probe.pNext = &presentIdQuery;
+        vkGetPhysicalDeviceFeatures2(physicalDevice_, &probe);
+        if (presentIdQuery.presentId) {
+            enabled.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+            caps_.presentIdSupported = true;
+            presentIdQuery.pNext = extFeatureChain;
+            extFeatureChain = &presentIdQuery;
+        }
+    }
+#endif
+#if defined(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)
+    VkPhysicalDevicePresentWaitFeaturesKHR presentWaitQuery = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+    if (caps_.presentIdSupported && hasExtension(available, VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 probe = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        probe.pNext = &presentWaitQuery;
+        vkGetPhysicalDeviceFeatures2(physicalDevice_, &probe);
+        if (presentWaitQuery.presentWait) {
+            enabled.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+            caps_.presentWaitSupported = true;
+            presentWaitQuery.pNext = extFeatureChain;
+            extFeatureChain = &presentWaitQuery;
+        }
+    }
+#endif
+#if defined(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT swapMaintQuery = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
+    if (hasExtension(available, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 probe = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        probe.pNext = &swapMaintQuery;
+        vkGetPhysicalDeviceFeatures2(physicalDevice_, &probe);
+        if (swapMaintQuery.swapchainMaintenance1) {
+            enabled.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+            caps_.swapchainMaintenance1Supported = true;
+            swapMaintQuery.pNext = extFeatureChain;
+            extFeatureChain = &swapMaintQuery;
+        }
+    }
+#endif
 
     VkPhysicalDevice16BitStorageFeatures storage16 = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    storage16.pNext                              = extFeatureChain;
     storage16.storageBuffer16BitAccess           = VK_TRUE;
     storage16.uniformAndStorageBuffer16BitAccess = VK_TRUE;
 
@@ -376,6 +432,21 @@ bool VkContext::createDevice()
         vkGetPastPresentationTimingGOOGLE_ = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
             vkGetDeviceProcAddr(device_, "vkGetPastPresentationTimingGOOGLE"));
     }
+#if defined(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)
+    if (caps_.presentWaitSupported) {
+        vkWaitForPresentKHR_ = reinterpret_cast<PFN_vkWaitForPresentKHR>(
+            vkGetDeviceProcAddr(device_, "vkWaitForPresentKHR"));
+        if (!vkWaitForPresentKHR_) {
+            caps_.presentWaitSupported = false;
+        }
+    }
+#endif
+    LOGI("WSI extensions: displayTiming=%s presentTiming=%s presentId=%s presentWait=%s swapchainMaint1=%s",
+         caps_.displayTimingSupported ? "yes" : "no",
+         caps_.presentTimingSupported ? "yes" : "no",
+         caps_.presentIdSupported ? "yes" : "no",
+         caps_.presentWaitSupported ? "yes" : "no",
+         caps_.swapchainMaintenance1Supported ? "yes" : "no");
     return true;
 }
 
@@ -405,6 +476,47 @@ uint64_t VkContext::queryLastPresentTimestampNs() const
         return 0;
     }
     return timings.back().actualPresentTime;
+}
+
+bool VkContext::waitForPresent(uint64_t presentId, uint64_t timeoutNs) const
+{
+#if defined(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)
+    if (!vkWaitForPresentKHR_ || device_ == VK_NULL_HANDLE || swapchain_ == VK_NULL_HANDLE || presentId == 0) {
+        return false;
+    }
+    return vkWaitForPresentKHR_(device_, swapchain_, presentId, timeoutNs) == VK_SUCCESS;
+#else
+    (void)presentId;
+    (void)timeoutNs;
+    return false;
+#endif
+}
+
+bool VkContext::setWindowFrameRate(ANativeWindow* window, float frameRate, int8_t compatibility)
+{
+#if defined(__ANDROID__)
+    if (!window || frameRate <= 0.0f) {
+        return false;
+    }
+    using PfnSetFrameRate = int32_t (*)(ANativeWindow*, float, int8_t);
+    static PfnSetFrameRate pfnSetFrameRate = reinterpret_cast<PfnSetFrameRate>(
+        dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+    if (!pfnSetFrameRate) {
+        return false;
+    }
+    const int32_t rc = pfnSetFrameRate(window, frameRate, compatibility);
+    if (rc != 0) {
+        LOGW("ANativeWindow_setFrameRate(%.1f Hz, compat=%d) returned %d", frameRate, (int)compatibility, rc);
+        return false;
+    }
+    LOGI("ANativeWindow_setFrameRate(%.1f Hz, compat=%d) succeeded", frameRate, (int)compatibility);
+    return true;
+#else
+    (void)window;
+    (void)frameRate;
+    (void)compatibility;
+    return false;
+#endif
 }
 
 bool VkContext::createSwapchain()
@@ -640,6 +752,11 @@ bool VkContext::createFrameResources()
 
     sync_.init(device_, queue_, swapchain_, swapchainImages_, commandBuffers_, acquireSemaphores_, presentSemaphores_, inFlightFences_);
     sync_.initStandardFunctions();
+#if defined(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)
+    if (caps_.presentWaitSupported && vkWaitForPresentKHR_) {
+        sync_.vulkanFunctions().vkWaitForPresentKHR = vkWaitForPresentKHR_;
+    }
+#endif
     return true;
 }
 

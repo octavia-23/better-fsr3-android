@@ -387,15 +387,30 @@ FfxFloat32x2 LoadInputMotionVector(FfxInt32x2 iPxDilatedMotionVectorPos)
 
 #if defined(FSR3UPSCALER_BIND_SRV_INTERNAL_UPSCALED)
 layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_INTERNAL_UPSCALED) uniform texture2D  r_internal_upscaled_color;
+#if defined(FSR3UPSCALER_BIND_SRV_INTERNAL_UPSCALED_LOCK)
+layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_INTERNAL_UPSCALED_LOCK) uniform texture2D  r_internal_upscaled_lock;
+#endif
 
 FfxFloat32x4 LoadHistory(FfxInt32x2 iPxHistory)
 {
+#if defined(FSR3UPSCALER_BIND_SRV_INTERNAL_UPSCALED_LOCK)
+	return FfxFloat32x4(
+		texelFetch(r_internal_upscaled_color, iPxHistory, 0).rgb,
+		texelFetch(r_internal_upscaled_lock, iPxHistory, 0).r);
+#else
 	return texelFetch(r_internal_upscaled_color, iPxHistory, 0);
+#endif
 }
 
 FfxFloat32x4 SampleHistory(FfxFloat32x2 fUV)
 {
+#if defined(FSR3UPSCALER_BIND_SRV_INTERNAL_UPSCALED_LOCK)
+    return FfxFloat32x4(
+        textureLod(sampler2D(r_internal_upscaled_color, s_LinearClamp), fUV, 0.0).rgb,
+        textureLod(sampler2D(r_internal_upscaled_lock, s_LinearClamp), fUV, 0.0).r);
+#else
     return textureLod(sampler2D(r_internal_upscaled_color, s_LinearClamp), fUV, 0.0);
+#endif
 }
 #endif
 
@@ -437,6 +452,22 @@ FfxFloat32x3 SampleRCAS_Input(FfxFloat32x2 fUV)
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_INTERNAL_UPSCALED)
+#if defined(FSR3UPSCALER_BIND_UAV_INTERNAL_UPSCALED_LOCK)
+layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_INTERNAL_UPSCALED, r11f_g11f_b10f) writeonly uniform image2D  rw_internal_upscaled_color;
+layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_INTERNAL_UPSCALED_LOCK, r8) writeonly uniform image2D  rw_internal_upscaled_lock;
+
+void StoreReprojectedHistory(FfxInt32x2 iPxHistory, FfxFloat32x4 fHistory)
+{
+	imageStore(rw_internal_upscaled_color, iPxHistory, FfxFloat32x4(fHistory.rgb, 1.0));
+	imageStore(rw_internal_upscaled_lock, iPxHistory, FfxFloat32x4(fHistory.w, 0.0, 0.0, 0.0));
+}
+
+void StoreInternalColorAndWeight(FfxInt32x2 iPxPos, FfxFloat32x4 fColorAndWeight)
+{
+	imageStore(rw_internal_upscaled_color, iPxPos, FfxFloat32x4(fColorAndWeight.rgb, 1.0));
+	imageStore(rw_internal_upscaled_lock, iPxPos, FfxFloat32x4(fColorAndWeight.w, 0.0, 0.0, 0.0));
+}
+#else
 layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_INTERNAL_UPSCALED, rgba16f) writeonly uniform image2D  rw_internal_upscaled_color;
 
 void StoreReprojectedHistory(FfxInt32x2 iPxHistory, FfxFloat32x4 fHistory)
@@ -448,6 +479,7 @@ void StoreInternalColorAndWeight(FfxInt32x2 iPxPos, FfxFloat32x4 fColorAndWeight
 {
 	imageStore(rw_internal_upscaled_color, iPxPos, fColorAndWeight);
 }
+#endif
 #endif
 
 #if defined(FSR3UPSCALER_BIND_UAV_UPSCALED_OUTPUT)

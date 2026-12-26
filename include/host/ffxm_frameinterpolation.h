@@ -77,6 +77,10 @@ typedef struct FfxmFrameInterpolationDispatchDescription {
     /// historyColor or advancing historyIndex. Set true on intermediate frames of 3x/4x MFG
     /// (e.g. t=1/3 for 3x; t=0.25, 0.50 for 4x), and false on the final generated frame.
     bool             skipHistoryUpdate;
+    /// Optional external previous-frame HUD-less color (same size/format as currentBackBuffer).
+    /// When supplied, FrameInterpolation binds it directly as the previous frame and skips
+    /// writing to its internal history buffer (zero-copy history ping-pong).
+    FfxmResource     prevHudLessColor;
 } FfxmFrameInterpolationDispatchDescription;
 
 typedef struct FFXM_ALIGNAS(8) FfxmFrameInterpolationContext {

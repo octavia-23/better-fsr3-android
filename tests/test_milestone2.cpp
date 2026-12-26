@@ -48,6 +48,7 @@ static PFN_vkGetDeviceProcAddr s_pfnRealGetDeviceProcAddr = nullptr;
 static PFN_vkGetPhysicalDeviceProperties2 s_pfnRealGetPhysicalDeviceProperties2 = nullptr;
 static PFN_vkGetPhysicalDeviceFeatures2 s_pfnRealGetPhysicalDeviceFeatures2 = nullptr;
 static PFN_vkGetPhysicalDeviceMemoryProperties s_pfnRealGetPhysicalDeviceMemoryProperties = nullptr;
+static PFN_vkGetPhysicalDeviceFormatProperties s_pfnRealGetPhysicalDeviceFormatProperties = nullptr;
 #endif
 
 #if !defined(ANDROID)
@@ -174,6 +175,12 @@ extern "C" {
     VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
         VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*) {}
 
+    VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
+        VkPhysicalDevice, VkFormat, VkFormatProperties* pFormatProperties)
+    {
+        if (pFormatProperties) *pFormatProperties = {};
+    }
+
     VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(
         VkCommandBuffer, uint32_t, uint32_t, const VkViewport*) {}
 
@@ -251,8 +258,16 @@ extern "C" {
         }
     }
 
-    VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* pFormatProperties)
+    VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties* pFormatProperties)
     {
+#if defined(_WIN32)
+        if (s_pfnRealGetPhysicalDeviceFormatProperties) {
+            s_pfnRealGetPhysicalDeviceFormatProperties(physicalDevice, format, pFormatProperties);
+            return;
+        }
+#endif
+        (void)physicalDevice;
+        (void)format;
         if (pFormatProperties) {
             pFormatProperties->linearTilingFeatures = 0;
             pFormatProperties->optimalTilingFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
@@ -1134,15 +1149,15 @@ void TestSuccessfulContextCreation()
     TEST_CHECK(s_DestroyedContextId == 100);
     TEST_CHECK(s_BackendContextActive == false);
 
-    // Verify occurrence-aware resource balance (19 surfaces, 4 copy resources, 0 leaks, 0 double-frees)
+    // Verify occurrence-aware resource balance (20 surfaces, 4 copy resources, 0 leaks, 0 double-frees)
     VerifyOccurrenceAwareResourceBalance();
-    TEST_CHECK(s_ResourceCreationCounts.size() == 23); // 19 textures + 4 copy staging resources
+    TEST_CHECK(s_ResourceCreationCounts.size() == 24); // 20 textures + 4 copy staging resources
 
     // Verify context was cleanly zeroed
     uint8_t zeros[sizeof(FfxmFsr3UpscalerContext)] = {};
     TEST_CHECK(memcmp(&context, zeros, sizeof(context)) == 0);
 
-    std::cout << "PASS: Context Creation and Resource Allocation verified (19 surfaces, 4 copy resources, 0 leaks)." << std::endl;
+    std::cout << "PASS: Context Creation and Resource Allocation verified (20 surfaces, 4 copy resources, 0 leaks)." << std::endl;
 }
 
 // 3. Unsupported FP16 Hardware Rejection
@@ -1296,7 +1311,7 @@ void TestRepeatedCreateDestroyCycles()
 
     // Verify occurrence-aware tracking across all 10 cycles
     VerifyOccurrenceAwareResourceBalance();
-    TEST_CHECK(s_ResourceCreationCounts.size() == 230); // 23 resources * 10 cycles
+    TEST_CHECK(s_ResourceCreationCounts.size() == 240); // 24 resources * 10 cycles
 
     std::cout << "PASS: 10 repeated create/destroy cycles executed with 100% resource tracking fidelity." << std::endl;
 }
@@ -1550,7 +1565,7 @@ void TestInternalResourceDescriptionsRegressionTable()
         uint32_t               initDataSize;
     };
 
-    const ExpectedResourceDesc expectedTable[19] = {
+    const ExpectedResourceDesc expectedTable[FFXM_FSR3UPSCALER_INTERNAL_SURFACE_COUNT] = {
         // 0. ACCUMULATION_1
         { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_ACCUMULATION_1, L"FSR3UPSCALER_Accumulation1",
           FFXM_SURFACE_FORMAT_R8_UNORM, 1920, 1080, 1,
@@ -1586,32 +1601,39 @@ void TestInternalResourceDescriptionsRegressionTable()
           static_cast<FfxmResourceUsage>(FFXM_RESOURCE_USAGE_RENDERTARGET | FFXM_RESOURCE_USAGE_UAV),
           FFXM_RESOURCE_STATE_UNORDERED_ACCESS, 0 },
 
-        // 5. SHADING_CHANGE (Aliasable)
-        { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_SHADING_CHANGE, L"FSR3UPSCALER_ShadingChange",
-          FFXM_SURFACE_FORMAT_R8_UNORM, 960, 540, 1,
-          FFXM_RESOURCE_FLAGS_ALIASABLE,
-          static_cast<FfxmResourceUsage>(FFXM_RESOURCE_USAGE_RENDERTARGET | FFXM_RESOURCE_USAGE_UAV),
-          FFXM_RESOURCE_STATE_UNORDERED_ACCESS, 0 },
-
-        // 6. NEW_LOCKS (Aliasable)
+        // 5. NEW_LOCKS (Aliasable) (Legacy SHADING_CHANGE removed after Phase 3 fusion)
         { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_NEW_LOCKS, L"FSR3UPSCALER_NewLocks",
           FFXM_SURFACE_FORMAT_R8_UNORM, 3840, 2160, 1,
           FFXM_RESOURCE_FLAGS_ALIASABLE,
           FFXM_RESOURCE_USAGE_UAV,
           FFXM_RESOURCE_STATE_UNORDERED_ACCESS, 0 },
 
-        // 7. INTERNAL_UPSCALED_COLOR_1
+        // 6. INTERNAL_UPSCALED_COLOR_1
         { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR_1, L"FSR3UPSCALER_InternalUpscaled1",
           FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT, 3840, 2160, 1,
           FFXM_RESOURCE_FLAGS_NONE,
           static_cast<FfxmResourceUsage>(FFXM_RESOURCE_USAGE_RENDERTARGET | FFXM_RESOURCE_USAGE_UAV),
           FFXM_RESOURCE_STATE_UNORDERED_ACCESS, 0 },
 
-        // 8. INTERNAL_UPSCALED_COLOR_2
+        // 7. INTERNAL_UPSCALED_COLOR_2
         { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR_2, L"FSR3UPSCALER_InternalUpscaled2",
           FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT, 3840, 2160, 1,
           FFXM_RESOURCE_FLAGS_NONE,
           static_cast<FfxmResourceUsage>(FFXM_RESOURCE_USAGE_RENDERTARGET | FFXM_RESOURCE_USAGE_UAV),
+          FFXM_RESOURCE_STATE_UNORDERED_ACCESS, 0 },
+
+        // 8. INTERNAL_UPSCALED_LOCK_1 (1x1 placeholder when mock reports no B10G11R11 storage)
+        { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK_1, L"FSR3UPSCALER_InternalUpscaledLock1",
+          FFXM_SURFACE_FORMAT_R8_UNORM, 1, 1, 1,
+          FFXM_RESOURCE_FLAGS_NONE,
+          FFXM_RESOURCE_USAGE_UAV,
+          FFXM_RESOURCE_STATE_UNORDERED_ACCESS, 0 },
+
+        // 9. INTERNAL_UPSCALED_LOCK_2 (1x1 placeholder when mock reports no B10G11R11 storage)
+        { FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_LOCK_2, L"FSR3UPSCALER_InternalUpscaledLock2",
+          FFXM_SURFACE_FORMAT_R8_UNORM, 1, 1, 1,
+          FFXM_RESOURCE_FLAGS_NONE,
+          FFXM_RESOURCE_USAGE_UAV,
           FFXM_RESOURCE_STATE_UNORDERED_ACCESS, 0 },
 
         // 9. SPD_MIPS (Aliasable, full mip chain)
@@ -1685,7 +1707,7 @@ void TestInternalResourceDescriptionsRegressionTable()
           FFXM_RESOURCE_STATE_UNORDERED_ACCESS, 0 }
     };
 
-    for (size_t i = 0; i < 19; ++i) {
+    for (size_t i = 0; i < FFXM_FSR3UPSCALER_INTERNAL_SURFACE_COUNT; ++i) {
         const auto& actual = s_CapturedResourceDescriptions[i];
         const auto& expected = expectedTable[i];
 
@@ -2015,7 +2037,7 @@ void TestM3PrepareInputsPassExecution()
     SetupMockInterface(&desc.backendInterface);
 
     TEST_CHECK(ffxmFsr3UpscalerContextCreate(&context, &desc) == FFXM_OK);
-    TEST_CHECK(s_CreatePipelineCallCount == 11);
+    TEST_CHECK(s_CreatePipelineCallCount == 10);
 
     FfxmFsr3UpscalerContext_Private* priv = reinterpret_cast<FfxmFsr3UpscalerContext_Private*>(&context);
     TEST_CHECK(priv->pipelinePrepareInputs.pipeline != nullptr);
@@ -2023,13 +2045,8 @@ void TestM3PrepareInputsPassExecution()
     TEST_CHECK(priv->pipelinePrepareInputs.uavTextureCount == 5);
     TEST_CHECK(priv->pipelinePrepareInputs.constCount == 1);
 
-    TEST_CHECK(priv->pipelineShadingChange.pipeline != nullptr);
-    TEST_CHECK(priv->pipelineShadingChange.srvTextureCount == 1);
-    TEST_CHECK(priv->pipelineShadingChange.uavTextureCount == 1);
-    TEST_CHECK(priv->pipelineShadingChange.constCount == 1);
-    TEST_CHECK(priv->pipelineShadingChange.srvTextureBindings[0].resourceIdentifier == FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_SPD_MIPS);
-    TEST_CHECK(priv->pipelineShadingChange.uavTextureBindings[0].resourceIdentifier == FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_SHADING_CHANGE);
-    TEST_CHECK(priv->pipelineShadingChange.constantBufferBindings[0].resourceIdentifier == FFXM_FSR3UPSCALER_CONSTANTBUFFER_IDENTIFIER_FSR3UPSCALER);
+    // Legacy standalone SHADING_CHANGE pass was removed after Phase 3 fusion.
+    TEST_CHECK(priv->pipelineShadingChange.pipeline == nullptr);
 
     TEST_CHECK(priv->pipelinePrepareReactivity.pipeline != nullptr);
     TEST_CHECK(priv->pipelinePrepareReactivity.srvTextureCount == 9);
@@ -3020,11 +3037,8 @@ static void TestM3ComputeShadingChange()
 
     TEST_CHECK(ffxmFsr3UpscalerContextCreate(&context, &desc) == FFXM_OK);
     FfxmFsr3UpscalerContext_Private* priv = reinterpret_cast<FfxmFsr3UpscalerContext_Private*>(&context);
-    TEST_CHECK(priv->pipelineShadingChange.pipeline != nullptr);
-
-    // Verify internal surface allocation for Shading Change: R8_UNORM, half render resolution
-    TEST_CHECK(priv->srvResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_SHADING_CHANGE].internalIndex != -1);
-    TEST_CHECK(priv->uavResources[FFXM_FSR3UPSCALER_RESOURCE_IDENTIFIER_SHADING_CHANGE].internalIndex != -1);
+    // Legacy standalone SHADING_CHANGE pass and surface were removed after Phase 3 fusion.
+    TEST_CHECK(priv->pipelineShadingChange.pipeline == nullptr);
 
     FfxmCommandList dummyCmdList = reinterpret_cast<FfxmCommandList>(0xABCD);
     FfxmFsr3UpscalerDispatchDescription dispDesc = {};
@@ -3055,6 +3069,7 @@ static void TestM3ComputeShadingChange()
         return nullptr;
     };
     auto findShadingChangeJob = [&]() -> const FfxmGpuJobDescription* {
+        if (priv->pipelineShadingChange.pipeline == nullptr) return nullptr;
         for (const auto& job : s_ScheduledGpuJobs) {
             if (job.jobType == FFXM_GPU_JOB_COMPUTE &&
                 job.computeJobDescriptor.pipeline.pipeline == priv->pipelineShadingChange.pipeline) {
@@ -3679,23 +3694,23 @@ static void TestM3LumaInstabilityAndAccumulatePipelines()
         SetupMockInterface(&desc.backendInterface);
 
         TEST_CHECK(ffxmFsr3UpscalerContextCreate(&context, &desc) == FFXM_OK);
-        TEST_CHECK(s_CreatePipelineCallCount == 11);
+        TEST_CHECK(s_CreatePipelineCallCount == 10);
 
         FfxmFsr3UpscalerContext_Private* priv = reinterpret_cast<FfxmFsr3UpscalerContext_Private*>(&context);
         TEST_CHECK(priv->pipelinePrepareInputs.pipeline != nullptr);
         TEST_CHECK(priv->pipelineLumaPyramid.pipeline != nullptr);
         TEST_CHECK(priv->pipelineShadingChangePyramid.pipeline != nullptr);
-        TEST_CHECK(priv->pipelineShadingChange.pipeline != nullptr);
+        TEST_CHECK(priv->pipelineShadingChange.pipeline == nullptr);
         TEST_CHECK(priv->pipelinePrepareReactivity.pipeline != nullptr);
         TEST_CHECK(priv->pipelineLumaInstability.pipeline != nullptr);
         TEST_CHECK(priv->pipelineAccumulate.pipeline != nullptr);
 
         TEST_CHECK(ffxmFsr3UpscalerContextDestroy(&context) == FFXM_OK);
-        TEST_CHECK(s_DestroyPipelineCallCount == 11);
+        TEST_CHECK(s_DestroyPipelineCallCount == 10);
         VerifyOccurrenceAwareResourceBalance();
     }
 
-    std::cout << "PASS: All 11 compute passes, permutations, and pipeline rollback behaviors verified." << std::endl;
+    std::cout << "PASS: All 10 compute passes, permutations, and pipeline rollback behaviors verified." << std::endl;
 }
 
 static void TestM3ComputeLumaInstabilityAndAccumulate()
@@ -4089,6 +4104,7 @@ static void TestM3PrepareInputsRealVulkanExecution()
     s_pfnRealGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)GetProcAddress(hVk, "vkGetPhysicalDeviceProperties2");
     s_pfnRealGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)GetProcAddress(hVk, "vkGetPhysicalDeviceFeatures2");
     s_pfnRealGetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)GetProcAddress(hVk, "vkGetPhysicalDeviceMemoryProperties");
+    s_pfnRealGetPhysicalDeviceFormatProperties = (PFN_vkGetPhysicalDeviceFormatProperties)GetProcAddress(hVk, "vkGetPhysicalDeviceFormatProperties");
 
     if (!pfnCreateInstance || !pfnDestroyInstance || !pfnEnumeratePhysicalDevices || !pfnCreateDevice || !s_pfnRealGetDeviceProcAddr) {
         std::cout << "INFO: Incomplete Vulkan entry points in vulkan-1.dll; skipping hardware dispatch." << std::endl;
@@ -4288,7 +4304,7 @@ static void TestM3PrepareInputsRealVulkanExecution()
     TEST_CHECK(privReal->pipelinePrepareInputs.pipeline != nullptr);
     TEST_CHECK(privReal->pipelineLumaPyramid.pipeline != nullptr);
     TEST_CHECK(privReal->pipelineShadingChangePyramid.pipeline != nullptr);
-    TEST_CHECK(privReal->pipelineShadingChange.pipeline != nullptr);
+    TEST_CHECK(privReal->pipelineShadingChange.pipeline == nullptr);
     TEST_CHECK(privReal->pipelinePrepareReactivity.pipeline != nullptr);
     TEST_CHECK(privReal->pipelineLumaInstability.pipeline != nullptr);
     TEST_CHECK(privReal->pipelineAccumulate.pipeline != nullptr);
@@ -7487,9 +7503,13 @@ static void TestPhase5FrameGenerationArchitecture()
         ResetMockState();
         TEST_CHECK(ffxmOpticalflowContextCreate(&ctx, &desc) == FFXM_OK);
         auto* priv = reinterpret_cast<FfxmOpticalflowContext_Private*>(&ctx);
-        TEST_CHECK(priv->opticalFlowPyramid.internalIndex != -1);
+        TEST_CHECK(priv->opticalFlowPyramid[0].internalIndex != -1);
+        TEST_CHECK(priv->opticalFlowPyramid[1].internalIndex != -1);
+        TEST_CHECK(priv->prevOpticalFlow[0].internalIndex != -1);
+        TEST_CHECK(priv->prevOpticalFlow[1].internalIndex != -1);
         TEST_CHECK(priv->sceneChangeHist.internalIndex != -1);
         TEST_CHECK(priv->frameIndex == 0);
+        TEST_CHECK(priv->historyIndex == 0);
         TEST_CHECK(priv->firstExecution == true);
 
         // Dispatch validation
@@ -7550,10 +7570,17 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(s_UnregisterResourcesCallCount == 1);
 
         // Destruction
-        int pyramidIdx = priv->opticalFlowPyramid.internalIndex;
+        int pyramidIdx0 = priv->opticalFlowPyramid[0].internalIndex;
+        int pyramidIdx1 = priv->opticalFlowPyramid[1].internalIndex;
+        int prevFlowIdx0 = priv->prevOpticalFlow[0].internalIndex;
+        int prevFlowIdx1 = priv->prevOpticalFlow[1].internalIndex;
         int histIdx = priv->sceneChangeHist.internalIndex;
+        TEST_CHECK(priv->historyIndex == 1);
         TEST_CHECK(ffxmOpticalflowContextDestroy(&ctx) == FFXM_OK);
-        TEST_CHECK(s_ResourceDestructionCounts[pyramidIdx] == 1);
+        TEST_CHECK(s_ResourceDestructionCounts[pyramidIdx0] == 1);
+        TEST_CHECK(s_ResourceDestructionCounts[pyramidIdx1] == 1);
+        TEST_CHECK(s_ResourceDestructionCounts[prevFlowIdx0] == 1);
+        TEST_CHECK(s_ResourceDestructionCounts[prevFlowIdx1] == 1);
         TEST_CHECK(s_ResourceDestructionCounts[histIdx] == 1);
         TEST_CHECK(s_DestroyBackendContextCalled == true);
     }
@@ -7649,6 +7676,31 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.uavTextures[1].internalIndex != -1);
         TEST_CHECK(s_ExecuteGpuJobsCallCount == 1);
         TEST_CHECK(s_UnregisterResourcesCallCount == 1);
+        TEST_CHECK(priv->historyIndex == 1);
+
+        // Zero-copy prevHudLessColor: mismatched format/size rejected; valid external history
+        // binds directly and does NOT flip internal historyIndex.
+        static int s_ExtPrev = 99;
+        badFi = fiDisp;
+        badFi.prevHudLessColor.resource = &s_ExtPrev;
+        badFi.prevHudLessColor.description.format = FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM;
+        TEST_CHECK(ffxmFrameInterpolationContextDispatch(&ctx, &badFi) == FFXM_ERROR_INVALID_ARGUMENT);
+        badFi = fiDisp;
+        badFi.prevHudLessColor.resource = &s_ExtPrev;
+        badFi.prevHudLessColor.description.width = 1280;
+        badFi.prevHudLessColor.description.height = 720;
+        TEST_CHECK(ffxmFrameInterpolationContextDispatch(&ctx, &badFi) == FFXM_ERROR_INVALID_ARGUMENT);
+        TEST_CHECK(priv->frameIndex == 1);
+        TEST_CHECK(priv->historyIndex == 1);
+
+        auto extFi = fiDisp;
+        extFi.prevHudLessColor.resource = &s_ExtPrev;
+        ResetDispatchTrackers();
+        TEST_CHECK(ffxmFrameInterpolationContextDispatch(&ctx, &extFi) == FFXM_OK);
+        TEST_CHECK(priv->frameIndex == 2);
+        TEST_CHECK(priv->historyIndex == 1); // Internal ping-pong did NOT advance!
+        const auto* cbData = reinterpret_cast<const FrameInterpolationConstants*>(s_ScheduledGpuJobs[0].computeJobDescriptor.cbs[0].data);
+        TEST_CHECK(cbData->uExternalPrevHistory == 1u);
 
         // Destruction
         int historyIdx0 = priv->historyColor[0].internalIndex;

@@ -1789,6 +1789,20 @@ FfxmErrorCode GetDeviceCapabilitiesVK(FfxmInterface* backendInterface, FfxmDevic
     deviceCapabilities->raytracingSupported = false;
     deviceCapabilities->computeQuadSupported = backendContext->computeQuadSupported;
 
+    const VkFormatFeatureFlags requiredStorageAndSampled =
+        VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    VkFormatProperties fmtProps = {};
+    vkGetPhysicalDeviceFormatProperties(backendContext->physicalDevice, VK_FORMAT_B10G11R11_UFLOAT_PACK32, &fmtProps);
+    deviceCapabilities->r11g11b10StorageSupported =
+        (fmtProps.optimalTilingFeatures & requiredStorageAndSampled) == requiredStorageAndSampled &&
+        (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+
+    fmtProps = {};
+    vkGetPhysicalDeviceFormatProperties(backendContext->physicalDevice, VK_FORMAT_R8G8_UNORM, &fmtProps);
+    deviceCapabilities->rg8UnormStorageSupported =
+        (fmtProps.optimalTilingFeatures & requiredStorageAndSampled) == requiredStorageAndSampled &&
+        (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+
     // check if extensions are enabled
 
     for (FfxmUInt32 i = 0; i < backendContext->numDeviceExtensions; i++)

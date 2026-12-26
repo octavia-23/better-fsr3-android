@@ -139,10 +139,19 @@ bool createSizedResources(App& app)
         pacing.targetFps = !strcmp(fps, "60") ? 60 : !strcmp(fps, "90") ? 90 : 120;
         pacing.mode = arm::SwapchainSync::PacingMode::TargetFps;
     }
+    char pwProp[PROP_VALUE_MAX] = {};
+    __system_property_get("debug.fsr3.present_wait", pwProp);
+    pacing.enablePresentWait = app.ctx.caps().presentWaitSupported &&
+        (app.frameGenEnabled || strcmp(pwProp, "1") == 0);
+    pacing.maxPresentQueueDepth = 1;
     app.ctx.sync().setPacingConfig(pacing);
-    LOGI("Presentation pacing: %s, frame generation %s",
+    if (app.window) {
+        VkContext::setWindowFrameRate(app.window, static_cast<float>(pacing.targetFps), /*FIXED_SOURCE=*/1);
+    }
+    LOGI("Presentation pacing: %s, frame generation %s, presentWait %s",
          pacing.mode == arm::SwapchainSync::PacingMode::TargetFps ? fps : "FIFO",
-         app.frameGenEnabled ? "on" : "off");
+         app.frameGenEnabled ? "on" : "off",
+         pacing.enablePresentWait ? "on" : "off");
     app.frameIndex = 0; // Ensures next dispatch triggers clean temporal reset
     return true;
 }

@@ -30,6 +30,8 @@ OP_TYPE_SAMPLER = 26
 OP_TYPE_STRUCT = 30
 OP_TYPE_ARRAY = 28
 OP_VARIABLE = 59
+OP_FUNCTION = 54
+OP_ENTRY_POINT = 15
 
 DECORATION_BINDING = 33
 DECORATION_DESCRIPTOR_SET = 34
@@ -42,11 +44,13 @@ STORAGE_STORAGE_BUFFER = 12
 
 
 def parse_spirv(data: bytes):
-    """Return (names, decorations, types, variables) from a SPIR-V binary."""
+    """Return (names, decorations, types, variables, used_ids) from a SPIR-V binary."""
     if len(data) < 20 or data[:4] != b"\x03\x02\x23\x07":
         raise ValueError("not a SPIR-V module")
     words = struct.unpack("<" + "I" * (len(data) // 4), data[: (len(data) // 4) * 4])
     names, decorations, types, variables = {}, {}, {}, {}
+    used_ids = set()
+    in_code = False
     i = 5
     while i < len(words):
         word0 = words[i]
@@ -55,6 +59,8 @@ def parse_spirv(data: bytes):
         if count == 0:
             break
         operands = words[i + 1 : i + count]
+        if opcode == OP_FUNCTION:
+            in_code = True
         if opcode == OP_NAME and len(operands) >= 2:
             text = struct.pack("<" + "I" * (len(operands) - 1), *operands[1:]).split(b"\0", 1)[0]
             names[operands[0]] = text.decode("utf-8", errors="replace")
@@ -70,18 +76,26 @@ def parse_spirv(data: bytes):
             types[operands[0]] = (opcode, operands)
         elif opcode == OP_VARIABLE and len(operands) >= 3:
             variables[operands[1]] = (operands[0], operands[2])
+        elif in_code:
+            # Record every operand referenced inside executable function bodies so
+            # statically unused global descriptors (e.g. r_lanczos_lut, s_PointClamp,
+            # r_luma_instability in Ultra Performance) are omitted like FidelityFX_SC.
+            for op in operands:
+                used_ids.add(op)
         i += count
-    return names, decorations, types, variables
+    return names, decorations, types, variables, used_ids
 
 
 def reflect(data: bytes):
     """Extract binding metadata grouped by CBV / SRV texture / UAV texture / sampler."""
-    names, decorations, types, variables = parse_spirv(data)
+    names, decorations, types, variables, used_ids = parse_spirv(data)
     groups = {"cbv": [], "srv": [], "uav": [], "sampler": [], "srvBuf": [], "uavBuf": [],
               "rtAccel": [], "rtTexture": []}
 
     for var_id, (ptr_type, storage) in variables.items():
         if storage not in (STORAGE_UNIFORM_CONSTANT, STORAGE_UNIFORM, STORAGE_PUSH_CONSTANT, STORAGE_STORAGE_BUFFER):
+            continue
+        if used_ids and var_id not in used_ids:
             continue
         dec = decorations.get(var_id, {})
         binding = dec.get("binding")

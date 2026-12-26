@@ -51,6 +51,8 @@ public:
         uint64_t   targetFrameTimeNs   = 16666666ull;   // Derived: 1,000,000,000 / targetFps
         bool       enableGpuPacingLock = false;         // Automatically true if mode != Unlocked
         uint64_t   gpuWaitTimeoutNs    = 1000000000ull; // 1 second timeout for GPU pacing fence
+        bool       enablePresentWait   = false;         // Cap CPU-to-display queue via VK_KHR_present_wait
+        uint32_t   maxPresentQueueDepth = 1;            // Max unpresented frames when enablePresentWait is true
     };
 
     struct PacingStats {
@@ -81,6 +83,7 @@ public:
         void (VKAPI_PTR *vkDestroyFence)(VkDevice, VkFence, const VkAllocationCallbacks*) = nullptr;
         VkResult (VKAPI_PTR *vkCreateSemaphore)(VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore*) = nullptr;
         void (VKAPI_PTR *vkDestroySemaphore)(VkDevice, VkSemaphore, const VkAllocationCallbacks*) = nullptr;
+        VkResult (VKAPI_PTR *vkWaitForPresentKHR)(VkDevice, VkSwapchainKHR, uint64_t, uint64_t) = nullptr;
         uint64_t (*getMonotonicTimeNs)() = nullptr;
         void (*sleepNs)(uint64_t ns) = nullptr;
     };
@@ -150,6 +153,7 @@ public:
         surfaceLost_ = false;
         lastPresentResult_ = PresentResult::Success;
         totalFramesSubmitted_ = 0;
+        lastPresentId_ = 0;
         resetPacingStats();
     }
 
@@ -181,6 +185,7 @@ public:
         surfaceLost_ = false;
         lastPresentResult_ = PresentResult::Success;
         totalFramesSubmitted_ = 0;
+        lastPresentId_ = 0;
         resetPacingStats();
     }
 
@@ -381,6 +386,22 @@ public:
             return false;
         }
 
+        if (pacingConfig_.enablePresentWait && fn_.vkWaitForPresentKHR && lastPresentId_ > 0) {
+            const uint32_t maxDepth = (std::max)(1u, pacingConfig_.maxPresentQueueDepth);
+            if (lastPresentId_ >= maxDepth) {
+                const uint64_t waitId = lastPresentId_ - (maxDepth - 1);
+                VkResult waitRes = fn_.vkWaitForPresentKHR(device_, swapchain_, waitId, pacingConfig_.gpuWaitTimeoutNs);
+                if (waitRes == VK_ERROR_DEVICE_LOST) {
+                    deviceLost_ = true;
+                    fenceReset_ = false;
+                    return false;
+                }
+                if (waitRes == VK_SUCCESS) {
+                    stats_.pacingWaitCount++;
+                }
+            }
+        }
+
         VkResult acquired = fn_.vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX,
                                                       acquireSemaphores_[frame_], VK_NULL_HANDLE,
                                                       outImageIndex);
@@ -515,8 +536,23 @@ public:
         present.swapchainCount     = 1;
         present.pSwapchains        = &swapchain_;
         present.pImageIndices      = &imageIndex;
+#if defined(VK_KHR_PRESENT_ID_EXTENSION_NAME)
+        uint64_t presentId = 0;
+        VkPresentIdKHR presentIdInfo = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+        if (pacingConfig_.enablePresentWait && fn_.vkWaitForPresentKHR) {
+            presentId = lastPresentId_ + 1;
+            presentIdInfo.swapchainCount = 1;
+            presentIdInfo.pPresentIds    = &presentId;
+            present.pNext                = &presentIdInfo;
+        }
+#endif
 
         VkResult presented = fn_.vkQueuePresentKHR(queue_, &present);
+#if defined(VK_KHR_PRESENT_ID_EXTENSION_NAME)
+        if ((presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR) && presentId != 0) {
+            lastPresentId_ = presentId;
+        }
+#endif
         imageAcquired_ = false;
         submissionQueued_ = false;
 
@@ -695,8 +731,23 @@ public:
         present.swapchainCount     = 1;
         present.pSwapchains        = &swapchain_;
         present.pImageIndices      = &imageIndex;
+#if defined(VK_KHR_PRESENT_ID_EXTENSION_NAME)
+        uint64_t presentId = 0;
+        VkPresentIdKHR presentIdInfo = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+        if (pacingConfig_.enablePresentWait && fn_.vkWaitForPresentKHR) {
+            presentId = lastPresentId_ + 1;
+            presentIdInfo.swapchainCount = 1;
+            presentIdInfo.pPresentIds    = &presentId;
+            present.pNext                = &presentIdInfo;
+        }
+#endif
 
         VkResult presented = fn_.vkQueuePresentKHR(queue_, &present);
+#if defined(VK_KHR_PRESENT_ID_EXTENSION_NAME)
+        if ((presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR) && presentId != 0) {
+            lastPresentId_ = presentId;
+        }
+#endif
         imageAcquired_ = false;
         submissionQueued_ = false;
 
@@ -841,6 +892,7 @@ private:
     mutable PacingStats      stats_;
     mutable bool             statsDirty_ = false;
     uint64_t                 totalFramesSubmitted_ = 0;
+    uint64_t                 lastPresentId_ = 0;
     uint64_t                 lastPresentTimeNs_ = 0;
     uint64_t                 nextPresentNs_ = 0;
     static constexpr size_t  kWindow = 256;

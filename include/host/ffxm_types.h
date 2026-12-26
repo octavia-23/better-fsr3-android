@@ -481,6 +481,8 @@ typedef struct FfxmDeviceCapabilities {
     bool                            fp16Supported;                          ///< The device supports FP16 in hardware.
     bool                            raytracingSupported;                    ///< The device supports ray tracing.
     bool                            computeQuadSupported;                   ///< Compute shaders support subgroup quad operations.
+    bool                            r11g11b10StorageSupported;              ///< B10G11R11_UFLOAT_PACK32 supports sampled + storage images.
+    bool                            rg8UnormStorageSupported;               ///< R8G8_UNORM supports sampled + storage images.
 } FfxmDeviceCapabilities;
 
 /// A structure encapsulating a 2-dimensional point, using 32bit unsigned integers.

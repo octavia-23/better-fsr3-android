@@ -22,11 +22,17 @@ layout (set = 0, binding = 4) uniform texture2D r_dilated_motion_vectors;
 layout (set = 0, binding = 5) uniform utexture2D r_reconstructed_prev_nearest_depth;
 
 #if FFXM_FI_RGBA8_OUTPUT
-layout (set = 0, binding = 6, rgba8) uniform image2D rw_interpolated_output;
+layout (set = 0, binding = 6, rgba8) uniform writeonly image2D rw_interpolated_output;
 #else
-layout (set = 0, binding = 6, rgba16f) uniform image2D rw_interpolated_output;
+layout (set = 0, binding = 6, rgba16f) uniform writeonly image2D rw_interpolated_output;
 #endif
-layout (set = 0, binding = 7, rgba16f) uniform image2D rw_history_color;
+#if FFXM_FI_HISTORY_RGBA8
+layout (set = 0, binding = 7, rgba8) uniform writeonly image2D rw_history_color;
+#elif FFXM_FI_HISTORY_R11G11B10F
+layout (set = 0, binding = 7, r11f_g11f_b10f) uniform writeonly image2D rw_history_color;
+#else
+layout (set = 0, binding = 7, rgba16f) uniform writeonly image2D rw_history_color;
+#endif
 
 layout (set = 0, binding = 8, std140) uniform cbFrameInterpolation_t {
     ivec2 iDisplaySize;
@@ -41,6 +47,8 @@ layout (set = 0, binding = 8, std140) uniform cbFrameInterpolation_t {
     uint  uSceneChangeValid;
     uint  uSceneChangeThreshold;
     uint  uSkipHistoryUpdate;
+    uint  uExternalPrevHistory;
+    uint  uPadding;
 } cbFrameInterpolation;
 
 layout (set = 0, binding = 9) uniform texture2D r_hud_less_color;
@@ -74,9 +82,9 @@ void main()
         : currWithUi;
 
     // History ping-pong: write this frame's HUD-less color directly instead of a full-screen copy.
-    // For multi-frame generation (3x/4x), intermediate sub-frames set uSkipHistoryUpdate = 1
-    // so every generated frame reads the same (prev, curr) pair before the final sub-frame commits.
-    if (cbFrameInterpolation.uSkipHistoryUpdate == 0u) {
+    // For multi-frame generation (3x/4x), intermediate sub-frames set uSkipHistoryUpdate = 1.
+    // When callers supply prevHudLessColor directly, uExternalPrevHistory = 1 skips the write entirely.
+    if (cbFrameInterpolation.uSkipHistoryUpdate == 0u && cbFrameInterpolation.uExternalPrevHistory == 0u) {
         imageStore(rw_history_color, pos, vec4(currScene));
     }
 
