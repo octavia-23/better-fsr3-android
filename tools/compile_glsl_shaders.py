@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # SPIR-V opcodes / enums used for descriptor reflection.
@@ -288,23 +289,55 @@ def compile_pass(glslc: str, root: Path, entry: dict, output_dir: Path, fp16: bo
     for inc in include_dirs:
         base_cmd += ["-I", str(inc)]
 
-    unique = {}
-    indirection = []
-    with tempfile.TemporaryDirectory(prefix="ffxm_spv_") as tmp:
-        spv_path = Path(tmp) / "out.spv"
-        for key_index in range(1 << len(axes)):
-            cmd = list(base_cmd)
-            for bit, axis in enumerate(axes):
-                cmd.append(f"-D{axis['define']}={(key_index >> bit) & 1}")
-            cmd += ["-c", str(source), "-o", str(spv_path)]
-            res = subprocess.run(cmd, capture_output=True, text=True)
+    use_opt = bool(entry.get("optimize", False))
+
+    def _compile_one(key_index: int):
+        cmd_base = list(base_cmd)
+        for bit, axis in enumerate(axes):
+            cmd_base.append(f"-D{axis['define']}={(key_index >> bit) & 1}")
+        with tempfile.TemporaryDirectory(prefix="ffxm_spv_") as tmp:
+            spv_path = Path(tmp) / "out.spv"
+            spv_opt_path = Path(tmp) / "out_opt.spv"
+            # 1) Compile unoptimized once to capture human-readable OpName reflection metadata
+            res = subprocess.run(cmd_base + ["-c", str(source), "-o", str(spv_path)], capture_output=True, text=True)
             if res.returncode != 0:
                 raise RuntimeError(f"glslc failed for {entry['name']} key=0x{key_index:x}:\n{res.stdout}\n{res.stderr}")
-            data = spv_path.read_bytes()
+            ref_data = spv_path.read_bytes()
+            ref_groups = reflect(ref_data)
+
+            if not use_opt:
+                digest = hashlib.md5(ref_data).hexdigest()
+                return key_index, digest, ref_data, ref_groups
+
+            name_by_slot = {}
+            for gname, items in ref_groups.items():
+                for binding, dset, name in items:
+                    name_by_slot[(gname, dset, binding)] = name
+
+            # 2) Compile with -O (spirv-opt) for passes empirically proven faster on Adreno 7xx.
+            #    Merge OpName strings from ref_groups onto the live bindings surviving -O.
+            res_opt = subprocess.run(cmd_base + ["-O", "-c", str(source), "-o", str(spv_opt_path)], capture_output=True, text=True)
+            if res_opt.returncode != 0:
+                raise RuntimeError(f"glslc -O failed for {entry['name']} key=0x{key_index:x}:\n{res_opt.stdout}\n{res_opt.stderr}")
+            data = spv_opt_path.read_bytes()
+            opt_groups = reflect(data)
+            for gname, items in opt_groups.items():
+                opt_groups[gname] = [
+                    (binding, dset, name_by_slot.get((gname, dset, binding), name))
+                    for (binding, dset, name) in items
+                ]
             digest = hashlib.md5(data).hexdigest()
+            return key_index, digest, data, opt_groups
+
+    unique = {}
+    indirection = [None] * (1 << len(axes))
+    total_keys = 1 << len(axes)
+    workers = min(max(os.cpu_count() or 4, 4), 16, total_keys)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for key_index, digest, data, opt_groups in pool.map(_compile_one, range(total_keys)):
             if digest not in unique:
-                unique[digest] = {"hash": digest, "data": data, "reflection": reflect(data)}
-            indirection.append(digest)
+                unique[digest] = {"hash": digest, "data": data, "reflection": opt_groups}
+            indirection[key_index] = digest
 
     by_hash = {b["hash"]: b for b in unique.values()}
     ordered = [by_hash[h] for h in dict.fromkeys(indirection)]
