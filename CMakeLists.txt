@@ -117,6 +117,7 @@ list(APPEND SRC "${FFXM_COMPONENTS_PATH}/fsr3upscaler/ffxm_fsr3upscaler.cpp")
 list(APPEND SRC "${FFXM_COMPONENTS_PATH}/opticalflow/ffxm_opticalflow.cpp")
 list(APPEND SRC "${FFXM_COMPONENTS_PATH}/frameinterpolation/ffxm_frameinterpolation.cpp")
 list(APPEND SRC "${FFXM_COMPONENTS_PATH}/frameinterpolation/ffxm_frame_pacer.cpp")
+list(APPEND SRC "${FFXM_COMPONENTS_PATH}/frameinterpolation/ffxm_adaptive_controller.cpp")
 
 add_library(Arm_ASR_api ${SRC})
 add_library(arm_asr::api ALIAS Arm_ASR_api)

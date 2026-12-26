@@ -35,6 +35,7 @@
 #include "src/components/opticalflow/ffxm_opticalflow_private.h"
 #include "host/ffxm_frameinterpolation.h"
 #include "host/ffxm_frame_pacer.h"
+#include "host/ffxm_adaptive_controller.h"
 #include "src/components/frameinterpolation/ffxm_frameinterpolation_private.h"
 #include "swapchain_frame_generator.h"
 
@@ -8323,6 +8324,74 @@ int main()
     TestFsr3QualityModePresets();
     TestVulkanBackendHardening();
     TestFramePacerDecoupledPresentation();
+
+    // Test #11: Adaptive Thermal & Frame-Time Governor (hysteresis, deadband, thermal bypass, recovery)
+    {
+        std::cout << "--- Test: Tier 3 #11 Adaptive Controller ---" << std::endl;
+        FfxmAdaptiveController* ctrl = nullptr;
+        TEST_CHECK(ffxmAdaptiveControllerCreate(nullptr, &ctrl) == FFXM_ERROR_INVALID_POINTER);
+        TEST_CHECK(ffxmAdaptiveControllerUpdate(nullptr, 8.0f, FFXM_ADAPTIVE_THERMAL_NONE, nullptr) == FFXM_ERROR_INVALID_POINTER);
+
+        FfxmAdaptiveControllerConfig cfg = {};
+        cfg.targetFrameTimeMs = 8.333f;
+        cfg.downgradeThresholdRatio = 1.08f;
+        cfg.upgradeThresholdRatio = 0.78f;
+        cfg.emaAlpha = 0.5f;
+        cfg.downgradeHysteresisFrames = 3;
+        cfg.upgradeHysteresisFrames = 5;
+        cfg.cooldownFrames = 2;
+        cfg.minMultiplier = 1;
+        cfg.maxMultiplier = 4;
+        cfg.minQualityMode = FFXM_FSR3UPSCALER_QUALITY_MODE_ULTRA_PERFORMANCE;
+        cfg.maxQualityMode = FFXM_FSR3UPSCALER_QUALITY_MODE_QUALITY;
+        cfg.thermalModerateCapMultiplier = 2;
+        cfg.thermalSevereBypassFg = true;
+        cfg.shedMultiplierFirst = true;
+        TEST_CHECK(ffxmAdaptiveControllerCreate(&cfg, &ctrl) == FFXM_OK);
+
+        FfxmAdaptiveDecision dec = {};
+        // 1. Steady-state inside deadband (0.85..1.02 * target) triggers zero transitions.
+        for (int i = 0; i < 30; ++i) {
+            const float ft = (i & 1) ? 7.1f : 8.5f;
+            TEST_CHECK(ffxmAdaptiveControllerUpdate(ctrl, ft, FFXM_ADAPTIVE_THERMAL_NONE, &dec) == FFXM_OK);
+            TEST_CHECK(!dec.changed);
+            TEST_CHECK(dec.fgMultiplier == 4);
+            TEST_CHECK(dec.qualityMode == FFXM_FSR3UPSCALER_QUALITY_MODE_QUALITY);
+        }
+
+        // 2. Sustained overload sheds FG multiplier 4->3->2->1 first, then quality.
+        for (int i = 0; i < 80; ++i) {
+            TEST_CHECK(ffxmAdaptiveControllerUpdate(ctrl, 14.0f, FFXM_ADAPTIVE_THERMAL_NONE, &dec) == FFXM_OK);
+        }
+        TEST_CHECK(dec.fgMultiplier == 1);
+        TEST_CHECK(dec.qualityMode == FFXM_FSR3UPSCALER_QUALITY_MODE_ULTRA_PERFORMANCE);
+
+        // 3. Recovery restores quality before FG multiplier when headroom persists.
+        for (int i = 0; i < 200; ++i) {
+            TEST_CHECK(ffxmAdaptiveControllerUpdate(ctrl, 4.0f, FFXM_ADAPTIVE_THERMAL_NONE, &dec) == FFXM_OK);
+        }
+        TEST_CHECK(dec.fgMultiplier == 4);
+        TEST_CHECK(dec.qualityMode == FFXM_FSR3UPSCALER_QUALITY_MODE_QUALITY);
+
+        // 4. Thermal MODERATE caps multiplier to 2x immediately; SEVERE bypasses FG to 1x immediately.
+        TEST_CHECK(ffxmAdaptiveControllerUpdate(ctrl, 4.0f, FFXM_ADAPTIVE_THERMAL_MODERATE, &dec) == FFXM_OK);
+        TEST_CHECK(dec.fgMultiplier == 2);
+        TEST_CHECK(dec.thermalLimited);
+        TEST_CHECK(ffxmAdaptiveControllerUpdate(ctrl, 4.0f, FFXM_ADAPTIVE_THERMAL_SEVERE, &dec) == FFXM_OK);
+        TEST_CHECK(dec.fgMultiplier == 1);
+        TEST_CHECK(dec.thermalLimited);
+
+        // 5. Reset restores maxMultiplier & maxQualityMode cleanly.
+        TEST_CHECK(ffxmAdaptiveControllerReset(ctrl) == FFXM_OK);
+        TEST_CHECK(ffxmAdaptiveControllerUpdate(ctrl, 7.5f, FFXM_ADAPTIVE_THERMAL_NONE, &dec) == FFXM_OK);
+        TEST_CHECK(dec.fgMultiplier == 4);
+        TEST_CHECK(dec.qualityMode == FFXM_FSR3UPSCALER_QUALITY_MODE_QUALITY);
+        TEST_CHECK(!dec.thermalLimited);
+
+        TEST_CHECK(ffxmAdaptiveControllerDestroy(ctrl) == FFXM_OK);
+        TEST_CHECK(ffxmAdaptiveControllerDestroy(nullptr) == FFXM_OK);
+        std::cout << "PASS: Adaptive controller hysteresis, deadband, and thermal bypass verified." << std::endl;
+    }
 
     std::cout << "============================================================" << std::endl;
     std::cout << "Summary: " << g_TestPasses << " checks PASSED, " << g_TestFailures << " FAILED." << std::endl;
