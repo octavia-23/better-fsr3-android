@@ -24,11 +24,25 @@ FfxFloat32 ComputeDisocclusions(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, Ff
 {
     const FfxFloat32 fNearestDepthInMeters = ffxMin(fCurrentDepthViewSpace * ViewSpaceToMetersFactor(), FSR3UPSCALER_FP16_MAX);
     const FfxFloat32 fReconstructedDeptMvThreshold = ReconstructedDepthMvPxThreshold(fNearestDepthInMeters);
+    const FfxInt32x2 iRenderSize = RenderSize();
 
-    fMotionVector *= FfxFloat32(Get4KVelocity(fMotionVector) > fReconstructedDeptMvThreshold);
+    // Fast static-pixel path: exact center weight is 1.0, skip bilinear setup and 3 redundant fetches.
+    if (Get4KVelocity(fMotionVector) <= fReconstructedDeptMvThreshold) {
+        const FfxInt32x2 iSamplePos = clamp(FfxInt32x2(fUv * iRenderSize), FfxInt32x2(0, 0), iRenderSize - FfxInt32x2(1, 1));
+        const FfxFloat32 fPrevNearestDepthViewSpace = GetViewSpaceDepth(LoadReconstructedPrevDepth(iSamplePos));
+        const FfxFloat32 fDepthDifference = fCurrentDepthViewSpace - fPrevNearestDepthViewSpace;
+        if (fDepthDifference > FSR3UPSCALER_FP32_MIN) {
+            const FfxFloat32 fHalfViewportWidth = length(FfxFloat32x2(iRenderSize) * 0.5f);
+            const FfxFloat32 fDepthThreshold = ffxMax(fCurrentDepthViewSpace, fPrevNearestDepthViewSpace);
+            const FfxFloat32 Ksep = 1.37e-05f;
+            const FfxFloat32 fRequiredDepthSeparation = Ksep * fHalfViewportWidth * fDepthThreshold;
+            return ffxSaturate(1.0f - ffxSaturate(FfxFloat32(fRequiredDepthSeparation / fDepthDifference)));
+        }
+        return 0.0f;
+    }
 
     const FfxFloat32x2 fReprojectedUv       = fUv + fMotionVector;
-    const BilinearSamplingData bilinearInfo = GetBilinearSamplingData(fReprojectedUv, RenderSize());
+    const BilinearSamplingData bilinearInfo = GetBilinearSamplingData(fReprojectedUv, iRenderSize);
 
     FfxFloat32 fDisocclusion            = 0.0f;
     FfxFloat32 fWeightSum               = 0.0f;
@@ -38,9 +52,9 @@ FfxFloat32 ComputeDisocclusions(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, Ff
     {
 
         const FfxInt32x2 iOffset    = bilinearInfo.iOffsets[iSampleIndex];
-        const FfxInt32x2 iSamplePos = ClampLoad(bilinearInfo.iBasePos, iOffset, FfxInt32x2(RenderSize()));
+        const FfxInt32x2 iSamplePos = ClampLoad(bilinearInfo.iBasePos, iOffset, iRenderSize);
 
-        if (IsOnScreen(iSamplePos, RenderSize())) {
+        if (IsOnScreen(iSamplePos, iRenderSize)) {
             const FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
             if (fWeight > fReconstructedDepthBilinearWeightThreshold) {
 
@@ -50,7 +64,7 @@ FfxFloat32 ComputeDisocclusions(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, Ff
                 bPotentialDisocclusion = bPotentialDisocclusion && (fDepthDifference > FSR3UPSCALER_FP32_MIN);
 
                 if (bPotentialDisocclusion) {
-                    const FfxFloat32 fHalfViewportWidth = length(FfxFloat32x2(RenderSize()) * 0.5f);
+                    const FfxFloat32 fHalfViewportWidth = length(FfxFloat32x2(iRenderSize) * 0.5f);
                     const FfxFloat32 fDepthThreshold    = ffxMax(fCurrentDepthViewSpace, fPrevNearestDepthViewSpace);
 
                     const FfxFloat32 Ksep = 1.37e-05f;
@@ -68,17 +82,21 @@ FfxFloat32 ComputeDisocclusions(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, Ff
     return fDisocclusion;
 }
 
-FfxFloat32 ComputeMotionDivergence(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, FfxFloat32 fCurrentDepthSample)
+FfxFloat32 ComputeMotionDivergence(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, FfxFloat32 fCurrentDepthViewSpace)
 {
+    const FfxFloat32 f4KVelocity = Get4KVelocity(fMotionVector);
+    if (f4KVelocity <= FSR3UPSCALER_FP32_MIN) {
+        return 0.0f;
+    }
+
     const FfxInt32x2 iPxReprojectedPos = FfxInt32x2((fUv + fMotionVector) * RenderSize());
     const FfxFloat32 fReprojectedDepth = LoadDilatedDepth(iPxReprojectedPos);
     const FfxFloat32x2 fReprojectedMotionVector = LoadDilatedMotionVector(iPxReprojectedPos);
 
     const FfxFloat32 fReprojectedVelocity = Get4KVelocity(fReprojectedMotionVector);
-    const FfxFloat32 f4KVelocity = Get4KVelocity(fMotionVector);
 
     const FfxFloat32 fNucleusDepthInMeters = GetViewSpaceDepthInMeters(fReprojectedDepth);
-    const FfxFloat32 fCurrentDepthInMeters = GetViewSpaceDepthInMeters(fCurrentDepthSample);
+    const FfxFloat32 fCurrentDepthInMeters = fCurrentDepthViewSpace * ViewSpaceToMetersFactor();
 
     const FfxFloat32 fDistanceFactor = MinDividedByMax(fNucleusDepthInMeters, fCurrentDepthInMeters);
     const FfxFloat32 fVelocityFactor = ffxSaturate(f4KVelocity / 10.0f);
@@ -89,7 +107,14 @@ FfxFloat32 ComputeMotionDivergence(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector,
 
 FfxFloat32 DilateReactiveMasks(FfxInt32x2 iPxPos, FfxFloat32x2 fUv)
 {
+#if defined(FFX_GLSL) && FFX_GLSL && defined(FSR3UPSCALER_BIND_SRV_REACTIVE_MASK)
+    // Default unbound reactive mask is 1x1: replace 9 texelFetch calls with 1 uniform read.
+    if (all(equal(textureSize(r_reactive_mask, 0), ivec2(1, 1)))) {
+        return LoadReactiveMask(FfxInt32x2(0, 0));
+    }
+#endif
     FfxFloat32 fDilatedReactiveMasks = 0.0f;
+    const FfxInt32x2 iRenderSize = RenderSize();
     
     FFX_UNROLL
     for (FfxInt32 y = -1; y <=1; y++)
@@ -97,7 +122,7 @@ FfxFloat32 DilateReactiveMasks(FfxInt32x2 iPxPos, FfxFloat32x2 fUv)
         FFX_UNROLL
         for (FfxInt32 x = -1; x <= 1; x++)
         {
-            const FfxInt32x2 sampleCoord = ClampLoad(iPxPos, FfxInt32x2(x, y), FfxInt32x2(RenderSize()));
+            const FfxInt32x2 sampleCoord = ClampLoad(iPxPos, FfxInt32x2(x, y), iRenderSize);
             fDilatedReactiveMasks = ffxMax(fDilatedReactiveMasks, LoadReactiveMask(sampleCoord));
         }
     }
@@ -138,14 +163,25 @@ FfxFloat32 ComputeThinFeatureConfidence(FfxInt32x2 iPxPos)
     FfxFloat32 fLumaMin = FSR3UPSCALER_FP32_MAX;
     FfxFloat32 fLumaMax = FSR3UPSCALER_FP32_MIN;
 
+    // Direct L1-cached 3x3 luma loads (zero barrier() stall on Adreno 7xx wave schedulers).
+    const FfxInt32x2 iRenderSize = RenderSize();
+    const FfxFloat32 fExp = Exposure();
     FFX_UNROLL
     for (FfxInt32 iSampleIndex = 0; iSampleIndex < iSampleCount; ++iSampleIndex) {
-        const FfxInt32x2 iPxSamplePos = ClampLoad(iPxPos, iSampleOffsets[iSampleIndex], FfxInt32x2(RenderSize()));
-        fSamples[iSampleIndex]        = LoadCurrentLuma(iPxSamplePos) * Exposure();
+        const FfxInt32x2 iPxSamplePos = ClampLoad(iPxPos, iSampleOffsets[iSampleIndex], iRenderSize);
+        fSamples[iSampleIndex]        = LoadCurrentLuma(iPxSamplePos) * fExp;
 
         fLumaMin = ffxMin(fLumaMin, fSamples[iSampleIndex]);
         fLumaMax = ffxMax(fLumaMax, fSamples[iSampleIndex]);
     }
+
+    // Hoist reciprocal luma range: replaces 8 FP32 divisions with 1 division + 8 multiplies.
+    const FfxFloat32 fLumaRange = fLumaMax - fLumaMin;
+    if (fLumaRange < 1e-5f)
+    {
+        return 0.0f;
+    }
+    const FfxFloat32 fInvLumaRange = 1.0f / fLumaRange;
 
     const FfxFloat32 fThreshold = 0.9f;
     FfxFloat32       fDissimilarLumaMin = FSR3UPSCALER_FP32_MAX;
@@ -167,7 +203,7 @@ FfxFloat32 ComputeThinFeatureConfidence(FfxInt32x2 iPxPos)
     FFX_UNROLL
     for (FfxInt32 iSampleIndex = 1; iSampleIndex < iSampleCount; ++iSampleIndex, ++iBitIndex) {
 
-        const FfxFloat32 fDifference = abs(fSamples[iSampleIndex] - fSamples[iNucleusIndex]) / (fLumaMax - fLumaMin);
+        const FfxFloat32 fDifference = abs(fSamples[iSampleIndex] - fSamples[iNucleusIndex]) * fInvLumaRange;
 
         if (fDifference < fThreshold)
         {
@@ -261,20 +297,21 @@ FfxFloat32 ComputeShadingChange(FfxFloat32x2 fUv)
 
 void PrepareReactivity(FfxInt32x2 iPxPos)
 {
-    const FfxFloat32x2 fUv = (iPxPos + 0.5f) / RenderSize();
+    const FfxInt32x2 iRenderSize = RenderSize();
+    if (!IsOnScreen(iPxPos, iRenderSize)) {
+        return;
+    }
+
+    const FfxFloat32x2 fUv = (iPxPos + 0.5f) / iRenderSize;
     const FfxFloat32x2 fMotionVector = LoadDilatedMotionVector(iPxPos);
 
-    // Discard small mvs
-    const FfxFloat32 f4KVelocity = Get4KVelocity(fMotionVector);
-
-    const FfxFloat32x2 fDilatedUv = fUv + fMotionVector;
     const FfxFloat32 fDilatedDepth = LoadDilatedDepth(iPxPos);
-    const FfxFloat32 fDepthInMeters = GetViewSpaceDepthInMeters(fDilatedDepth);
+    const FfxFloat32 fCurrentDepthViewSpace = GetViewSpaceDepth(fDilatedDepth);
 
-    const FfxFloat32 fDisocclusion = ComputeDisocclusions(fUv, fMotionVector, GetViewSpaceDepth(fDilatedDepth));
+    const FfxFloat32 fDisocclusion = ComputeDisocclusions(fUv, fMotionVector, fCurrentDepthViewSpace);
     const FfxFloat32 fShadingChange = ffxMax(DilateReactiveMasks(iPxPos, fUv), ComputeShadingChange(fUv));
 
-    const FfxFloat32 fMotionDivergence = ComputeMotionDivergence(fUv, fMotionVector, fDilatedDepth);
+    const FfxFloat32 fMotionDivergence = ComputeMotionDivergence(fUv, fMotionVector, fCurrentDepthViewSpace);
     const FfxFloat32 fDilatedTransparencyAndComposition = DilateTransparencyAndCompositionMasks(iPxPos, fUv);
     const FfxFloat32 fFinalReactiveness = ffxMax(fMotionDivergence, fDilatedTransparencyAndComposition);
 

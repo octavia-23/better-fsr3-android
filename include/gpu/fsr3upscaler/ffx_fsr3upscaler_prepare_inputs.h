@@ -26,23 +26,30 @@ void ReconstructPrevDepth(FfxInt32x2 iPxPos, FfxFloat32 fDepth, FfxFloat32x2 fMo
     const FfxFloat32 fReconstructedDeptMvThreshold = ReconstructedDepthMvPxThreshold(fNearestDepthInMeters);
 
     // Discard small mvs
-    fMotionVector *= FfxFloat32(Get4KVelocity(fMotionVector) > fReconstructedDeptMvThreshold);
+    const FfxBoolean bZeroMv = (Get4KVelocity(fMotionVector) <= fReconstructedDeptMvThreshold);
+    if (bZeroMv) {
+        // Static pixel fast path: exact center weight is 1.0, skip bilinear loop & 3 redundant atomics.
+        StoreReconstructedDepth(iPxPos, fDepth);
+        return;
+    }
 
-    const FfxFloat32x2 fUv = (iPxPos + FfxFloat32(0.5)) / RenderSize();
+    const FfxInt32x2 iRenderSize = RenderSize();
+    const FfxFloat32x2 fUv = (iPxPos + FfxFloat32(0.5)) / iRenderSize;
     const FfxFloat32x2 fReprojectedUv = fUv + fMotionVector;
-    const BilinearSamplingData bilinearInfo = GetBilinearSamplingData(fReprojectedUv, RenderSize());
+    const BilinearSamplingData bilinearInfo = GetBilinearSamplingData(fReprojectedUv, iRenderSize);
 
     // Project current depth into previous frame locations.
     // Push to all pixels having some contribution if reprojection is using bilinear logic.
+    FFX_UNROLL
     for (FfxInt32 iSampleIndex = 0; iSampleIndex < 4; iSampleIndex++) {
-        
+
         const FfxInt32x2 iOffset = bilinearInfo.iOffsets[iSampleIndex];
         const FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
 
         if (fWeight > fReconstructedDepthBilinearWeightThreshold) {
 
             const FfxInt32x2 iStorePos = bilinearInfo.iBasePos + iOffset;
-            if (IsOnScreen(iStorePos, RenderSize())) {
+            if (IsOnScreen(iStorePos, iRenderSize)) {
                 StoreReconstructedDepth(iStorePos, fDepth);
             }
         }
@@ -72,25 +79,27 @@ DepthExtents FindDepthExtents(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
         FfxInt32x2(+1, -1),
     };
 
-    // pull out the depth loads to allow SC to batch them
-    FfxFloat32 depth[9];
-    FfxInt32 iSampleIndex = 0;
-    FFX_UNROLL
-    for (iSampleIndex = 0; iSampleIndex < iSampleCount; ++iSampleIndex) {
+    const FfxInt32x2 iRenderSize = RenderSize();
 
+    // Direct L1-cached 3x3 depth loads (zero barrier() stall on Adreno 7xx wave schedulers).
+    FfxFloat32 depth[9];
+    FFX_UNROLL
+    for (FfxInt32 iSampleIndex = 0; iSampleIndex < iSampleCount; ++iSampleIndex) {
         FfxInt32x2 iPos     = iPxPos + iSampleOffsets[iSampleIndex];
         depth[iSampleIndex] = LoadInputDepth(iPos);
     }
 
-    // find closest depth
+    // find closest depth (preserve exact AMD tie-breaking and fFarthest update semantics)
     extents.fNearestCoord   = iPxPos;
     extents.fNearest        = depth[0];
     extents.fFarthest       = depth[0];
+    const FfxBoolean bInterior = (iPxPos.x > 0 && iPxPos.y > 0 &&
+                                  iPxPos.x < (iRenderSize.x - 1) && iPxPos.y < (iRenderSize.y - 1));
     FFX_UNROLL
-    for (iSampleIndex = 1; iSampleIndex < iSampleCount; ++iSampleIndex) {
+    for (FfxInt32 iSampleIndex = 1; iSampleIndex < iSampleCount; ++iSampleIndex) {
 
         const FfxInt32x2 iPos = iPxPos + iSampleOffsets[iSampleIndex];
-        if (IsOnScreen(iPos, RenderSize())) {
+        if (bInterior || IsOnScreen(iPos, iRenderSize)) {
 
             FfxFloat32 fNdDepth = depth[iSampleIndex];
 #if FFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH
@@ -134,6 +143,11 @@ FfxFloat32 GetCurrentFrameLuma(FfxInt32x2 iPxPos)
 
 void PrepareInputs(FfxInt32x2 iPxPos)
 {
+    const FfxInt32x2 iRenderSize = RenderSize();
+    if (!IsOnScreen(iPxPos, iRenderSize)) {
+        return;
+    }
+
     const DepthExtents depthExtents = FindDepthExtents(iPxPos);
     const FfxFloat32x2 fDilatedMotionVector = DilateMotionVector(iPxPos, depthExtents);
 
