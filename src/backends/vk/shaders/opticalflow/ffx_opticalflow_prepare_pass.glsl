@@ -113,7 +113,9 @@ void main()
     }
     barrier();
 
-    // Mip 3 (1/32 res) + low-contention Scene Change Detection
+    // Mip 3 (1/32 res). Flat-vs-flat luminance jump detection runs here; textured
+    // global camera-compensated Pearson/lit-pixel scene-cut detection runs in Search
+    // (where mip3 is complete and global shifts up to +-384 px are resolved).
     if (lid.x == 0 && lid.y == 0) {
         vec2 avg3 = 0.25 * (s_Mip2[0][0] + s_Mip2[0][1] + s_Mip2[1][0] + s_Mip2[1][1]);
         ivec2 mip3Size = max(ivec2(1), cbOpticalFlow.iResolution >> 3);

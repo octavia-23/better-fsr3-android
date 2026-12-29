@@ -5,6 +5,7 @@
 #include "opticalflow/ffxm_opticalflow_private.h"
 #include "host/ffxm_util.h"
 #include <ffxm_opticalflow_prepare_pass_permutations.h>
+#include <ffxm_opticalflow_global_pass_permutations.h>
 #include <ffxm_opticalflow_search_pass_permutations.h>
 #include <string.h>
 
@@ -18,6 +19,13 @@ static FfxmShaderBlob opticalflowGetPreparePassPermutationBlobByIndex(uint32_t p
     key.FFXM_OF_HDR         = (permutationOptions & FFXM_OF_PERM_HDR) != 0;
     const int32_t tableIndex = g_ffxm_opticalflow_prepare_pass_IndirectionTable[key.index];
     return POPULATE_SHADER_BLOB_FFX(g_ffxm_opticalflow_prepare_pass_PermutationInfo, tableIndex);
+}
+
+static FfxmShaderBlob opticalflowGetGlobalPassPermutationBlobByIndex(uint32_t permutationOptions)
+{
+    (void)permutationOptions;
+    const int32_t tableIndex = g_ffxm_opticalflow_global_pass_IndirectionTable[0];
+    return POPULATE_SHADER_BLOB_FFX(g_ffxm_opticalflow_global_pass_PermutationInfo, tableIndex);
 }
 
 static FfxmShaderBlob opticalflowGetSearchPassPermutationBlobByIndex(uint32_t permutationOptions)
@@ -40,6 +48,12 @@ FfxmErrorCode opticalflowGetPermutationBlobByIndex(
     case FFXM_OPTICALFLOW_PASS_PREPARE:
     {
         FfxmShaderBlob blob = opticalflowGetPreparePassPermutationBlobByIndex(permutationOptions);
+        memcpy(outBlob, &blob, sizeof(FfxmShaderBlob));
+        return FFXM_OK;
+    }
+    case FFXM_OPTICALFLOW_PASS_GLOBAL:
+    {
+        FfxmShaderBlob blob = opticalflowGetGlobalPassPermutationBlobByIndex(permutationOptions);
         memcpy(outBlob, &blob, sizeof(FfxmShaderBlob));
         return FFXM_OK;
     }

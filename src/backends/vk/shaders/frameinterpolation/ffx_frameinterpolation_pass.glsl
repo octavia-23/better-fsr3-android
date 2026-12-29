@@ -133,9 +133,10 @@ void main()
         : FI_H4(textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uvCurr, 0.0));
     FI_H4 colorPrev = FI_H4(textureLod(sampler2D(r_history_color, s_LinearClamp), uvPrev, 0.0));
 
-    // 5. Depth-linear + photometric disocclusion testing + 2-scale neighborhood inpainting.
+    // 5. Depth-linear + photometric + bidirectional flow-consistency disocclusion testing.
     //    Algebraically eliminate fDepthLinearB from |B/dc - B/dp| / min(B/dc, B/dp)
     //    -> |dp - dc| / min(dc, dp), cutting 3 FP32 divisions to 1 per pixel.
+    const bool hasGameMv = dot(gameMv, gameMv) > 1e-7;
     float currDepth = textureLod(sampler2D(r_dilated_depth, s_PointClamp), uv, 0.0).r;
     float prevDepth = uintBitsToFloat(textureLod(usampler2D(r_reconstructed_prev_nearest_depth, s_PointClamp), uvPrev, 0.0).r);
     float dc = max(currDepth + cbFrameInterpolation.fDepthLinearA, 1e-5);
@@ -153,7 +154,23 @@ void main()
     FI_H photoDisocc = FI_H(smoothstep(0.30, 0.75, float(photoErr)) * mvConflict);
     FI_H disocc = max(depthDisocc, photoDisocc * FI_H(0.15));
 
-    if (disocc > FI_H(0.05)) {
+    // Color-only flow-consistency disocclusion (when no depth delta and no game MVs):
+    // check warpErr FIRST (zero extra fetches) and only sample revMv on mismatched edge pixels!
+    bool colorOnlyMode = (cbFrameInterpolation.uHudLessValid == 0u) && (cbFrameInterpolation.uUiColorValid == 0u) && !hasGameMv;
+    FI_H flowDisocc = FI_H(0.0);
+    if (colorOnlyMode && !isStatic && depthDisocc < FI_H(0.05)) {
+        FI_H warpErr = dot(abs(colorCurr.rgb - colorPrev.rgb), FI_H3(0.299, 0.587, 0.114));
+        if (warpErr > FI_H(0.06)) {
+            vec2 revMv = textureLod(sampler2D(r_optical_flow, s_LinearClamp), uvPrev, 0.0).rg;
+            float mvDisagreePx = length((flowMv - revMv) * vec2(cbFrameInterpolation.iDisplaySize));
+            if (mvDisagreePx > 4.0) {
+                flowDisocc = FI_H(smoothstep(4.0, 18.0, mvDisagreePx) * smoothstep(0.06, 0.25, float(warpErr)));
+                disocc = max(disocc, flowDisocc);
+            }
+        }
+    }
+
+    if (disocc > FI_H(0.05) && flowDisocc < FI_H(0.25)) {
         // 2-scale neighborhood inpainting from current frame around uvCurr (s_LinearClamp handles edges).
         vec2 off1 = cbFrameInterpolation.fInvDisplaySize * 2.0;
         FI_H4 n0 = FI_H4(textureLod(sampler2D(r_hud_less_color, s_LinearClamp), uvCurr + vec2(-off1.x, 0.0), 0.0));
@@ -177,6 +194,24 @@ void main()
     FI_H wCurr = FI_H(1.0) - wPrev;
 
     FI_H4 interpolatedScene = wCurr * colorCurr + wPrev * colorPrev;
+
+    // Color-only baked-HUD static edge guard: exact texelFetch (faster than bilinear) only
+    // when warped colors actually disagree enough for a static HUD edge to have been smeared.
+    if (colorOnlyMode && !isStatic) {
+        FI_H3 dWarp = abs(colorCurr.rgb - colorPrev.rgb);
+        FI_H warpedErr = max(dWarp.r, max(dWarp.g, dWarp.b));
+        if (warpedErr > FI_H(0.025)) {
+            FI_H4 prevAtPos = FI_H4(texelFetch(r_history_color, pos, 0));
+            FI_H3 dPlace = abs(currScene.rgb - prevAtPos.rgb);
+            FI_H inPlaceErr = max(dPlace.r, max(dPlace.g, dPlace.b));
+            if (inPlaceErr < FI_H(0.035) && inPlaceErr + FI_H(0.025) < warpedErr) {
+                FI_H hudHold = FI_H(clamp((float(warpedErr - inPlaceErr) - 0.025) / 0.08, 0.0, 1.0));
+                FI_H4 stillAvg = FI_H(0.5) * (currScene + prevAtPos);
+                interpolatedScene = mix(interpolatedScene, stillAvg, hudHold);
+            }
+        }
+    }
+
     // Composite HUD/UI from the current frame only - never warp it with motion vectors.
     if (cbFrameInterpolation.uUiColorValid != 0u) {
         // Proper premultiplied-alpha UI overlay fixes dark/translucent HUDs & drop shadows.

@@ -38,7 +38,32 @@ if(EXISTS "${OF_PREPARE_SHADER}")
     add_shader_output("${OF_PREPARE_PERMUTATION_HEADER}")
 endif()
 
-# 2. Optical Flow Search Pass
+# 2. Optical Flow Global Pass (single-workgroup camera-shift & scene-cut)
+set(OF_GLOBAL_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/opticalflow/ffx_opticalflow_global_pass.glsl")
+set(OF_GLOBAL_PERMUTATION_HEADER "${FFXM_PASS_SHADER_OUTPUT_PATH}/ffxm_opticalflow_global_pass_permutations.h")
+
+if(EXISTS "${OF_GLOBAL_SHADER}")
+    file(RELATIVE_PATH OF_REL_SHADER_GLOBAL "${CMAKE_SOURCE_DIR}" "${OF_GLOBAL_SHADER}")
+    ffxm_manifest_permutation_args(ffxm_opticalflow_global_pass OF_GLOBAL_PERMUTATION_ARGS)
+    add_custom_command(
+        OUTPUT ${OF_GLOBAL_PERMUTATION_HEADER}
+        COMMAND ${FFXM_SC_EXECUTABLE}
+            ${FRAMEGEN_BASE_ARGS}
+            ${FRAMEGEN_GLSL_BASE_ARGS}
+            ${OF_GLOBAL_PERMUTATION_ARGS}
+            "-I${FRAMEGEN_REL_GPU_PATH}"
+            -name=ffxm_opticalflow_global_pass
+            -output=${FRAMEGEN_REL_OUTPUT}
+            ${OF_REL_SHADER_GLOBAL}
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        DEPENDS ${OF_GLOBAL_SHADER} "${FFXM_SHADER_MANIFEST_PATH}"
+        COMMENT "Compiling Optical Flow Global shader permutations with FidelityFX-SC..."
+        VERBATIM
+    )
+    add_shader_output("${OF_GLOBAL_PERMUTATION_HEADER}")
+endif()
+
+# 3. Optical Flow Search Pass
 set(OF_SEARCH_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/opticalflow/ffx_opticalflow_search_pass.glsl")
 set(OF_SEARCH_PERMUTATION_HEADER "${FFXM_PASS_SHADER_OUTPUT_PATH}/ffxm_opticalflow_search_pass_permutations.h")
 

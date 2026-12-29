@@ -7509,6 +7509,7 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(priv->prevOpticalFlow[0].internalIndex != -1);
         TEST_CHECK(priv->prevOpticalFlow[1].internalIndex != -1);
         TEST_CHECK(priv->sceneChangeHist.internalIndex != -1);
+        TEST_CHECK(priv->globalMotion.internalIndex != -1);
         TEST_CHECK(priv->frameIndex == 0);
         TEST_CHECK(priv->historyIndex == 0);
         TEST_CHECK(priv->firstExecution == true);
@@ -7548,7 +7549,7 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(ffxmOpticalflowContextDispatch(&ctx, &dispDesc) == FFXM_OK);
         TEST_CHECK(priv->frameIndex == 1);
         TEST_CHECK(priv->firstExecution == false);
-        TEST_CHECK(s_ScheduledGpuJobs.size() == 3);
+        TEST_CHECK(s_ScheduledGpuJobs.size() == 4);
         TEST_CHECK(s_ScheduledGpuJobs[0].jobType == FFXM_GPU_JOB_CLEAR_FLOAT);
         TEST_CHECK(s_ScheduledGpuJobs[0].clearJobDescriptor.target.internalIndex == priv->sceneChangeHist.internalIndex);
         TEST_CHECK(s_ScheduledGpuJobs[0].clearJobDescriptor.color[0] == 0.0f);
@@ -7561,12 +7562,18 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[2] == 1);
-        // Search Pass (quarter-res coarse-to-fine search)
+        // Global Pass (single-workgroup camera-shift & scene-cut)
         TEST_CHECK(s_ScheduledGpuJobs[2].jobType == FFXM_GPU_JOB_COMPUTE);
         TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.pipeline.pipeline != nullptr);
-        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
-        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[0] == 1);
+        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[1] == 1);
         TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[2] == 1);
+        // Search Pass (quarter-res coarse-to-fine search)
+        TEST_CHECK(s_ScheduledGpuJobs[3].jobType == FFXM_GPU_JOB_COMPUTE);
+        TEST_CHECK(s_ScheduledGpuJobs[3].computeJobDescriptor.pipeline.pipeline != nullptr);
+        TEST_CHECK(s_ScheduledGpuJobs[3].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[3].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[3].computeJobDescriptor.dimensions[2] == 1);
         TEST_CHECK(s_ExecuteGpuJobsCallCount == 1);
         TEST_CHECK(s_UnregisterResourcesCallCount == 1);
 
@@ -7576,6 +7583,7 @@ static void TestPhase5FrameGenerationArchitecture()
         int prevFlowIdx0 = priv->prevOpticalFlow[0].internalIndex;
         int prevFlowIdx1 = priv->prevOpticalFlow[1].internalIndex;
         int histIdx = priv->sceneChangeHist.internalIndex;
+        int globalIdx = priv->globalMotion.internalIndex;
         TEST_CHECK(priv->historyIndex == 1);
         TEST_CHECK(ffxmOpticalflowContextDestroy(&ctx) == FFXM_OK);
         TEST_CHECK(s_ResourceDestructionCounts[pyramidIdx0] == 1);
@@ -7583,6 +7591,7 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(s_ResourceDestructionCounts[prevFlowIdx0] == 1);
         TEST_CHECK(s_ResourceDestructionCounts[prevFlowIdx1] == 1);
         TEST_CHECK(s_ResourceDestructionCounts[histIdx] == 1);
+        TEST_CHECK(s_ResourceDestructionCounts[globalIdx] == 1);
         TEST_CHECK(s_DestroyBackendContextCalled == true);
     }
 

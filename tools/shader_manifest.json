@@ -169,6 +169,13 @@
       "fp16": false
     },
     {
+      "name": "ffxm_opticalflow_global_pass",
+      "source": "src/backends/vk/shaders/opticalflow/ffx_opticalflow_global_pass.glsl",
+      "includes": ["include/gpu"],
+      "axes": [],
+      "fp16": false
+    },
+    {
       "name": "ffxm_opticalflow_search_pass",
       "source": "src/backends/vk/shaders/opticalflow/ffx_opticalflow_search_pass.glsl",
       "includes": ["include/gpu"],

@@ -39,6 +39,7 @@ FfxmErrorCode ffxmOpticalflowContextCreate(
     priv->prevOpticalFlow[0].internalIndex = -1;
     priv->prevOpticalFlow[1].internalIndex = -1;
     priv->sceneChangeHist.internalIndex = -1;
+    priv->globalMotion.internalIndex = -1;
 
     // 1. Create backend context FIRST so backend state is initialized
     FfxmErrorCode err = priv->backendInterface.fpCreateBackendContext(&priv->backendInterface, &priv->effectContextId);
@@ -115,6 +116,15 @@ FfxmErrorCode ffxmOpticalflowContextCreate(
             ffxmOpticalflowContextDestroy(context);
             return err;
         }
+
+        // Allocate 1x1 RGBA16F global camera motion vector (xy=mip0 shift, z=mag, w=exposureShift)
+        resDesc.resourceDescription.format = FFXM_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+        resDesc.name = L"OpticalFlow_GlobalMotion";
+        err = priv->backendInterface.fpCreateResource(&priv->backendInterface, &resDesc, priv->effectContextId, &priv->globalMotion);
+        if (err != FFXM_OK) {
+            ffxmOpticalflowContextDestroy(context);
+            return err;
+        }
     }
 
     // 4. Create compute pipelines for Prepare and Search passes
@@ -144,6 +154,21 @@ FfxmErrorCode ffxmOpticalflowContextCreate(
             &pipelineDescription,
             priv->effectContextId,
             &priv->pipelinePrepare);
+        if (err != FFXM_OK) {
+            ffxmOpticalflowContextDestroy(context);
+            return err;
+        }
+
+        std::wcscpy(pipelineDescription.name, L"OPTICALFLOW-GLOBAL");
+        err = priv->backendInterface.fpCreateComputePipeline(
+            &priv->backendInterface,
+            FFXM_EFFECT_OPTICALFLOW,
+            FFXM_OPTICALFLOW_PASS_GLOBAL,
+            0,
+            0,
+            &pipelineDescription,
+            priv->effectContextId,
+            &priv->pipelineGlobal);
         if (err != FFXM_OK) {
             ffxmOpticalflowContextDestroy(context);
             return err;
@@ -299,7 +324,36 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
             return result;
         }
 
-        // 2. Search job (hierarchical EPZS-lite optical flow vectors + temporal predictor + median filter)
+        // 2. Global camera-shift + Pearson/lit-pixel scene-cut job (single 1x1x1 workgroup!)
+        FfxmGpuJobDescription jobGlobal = {};
+        jobGlobal.jobType = FFXM_GPU_JOB_COMPUTE;
+        jobGlobal.computeJobDescriptor.pipeline = priv->pipelineGlobal;
+        jobGlobal.computeJobDescriptor.dimensions[0] = 1;
+        jobGlobal.computeJobDescriptor.dimensions[1] = 1;
+        jobGlobal.computeJobDescriptor.dimensions[2] = 1;
+
+        jobGlobal.computeJobDescriptor.srvTextures[0] = currPyramid;
+        std::wcscpy(jobGlobal.computeJobDescriptor.srvTextureNames[0], L"r_optical_flow_pyramid");
+
+        jobGlobal.computeJobDescriptor.uavTextures[0] = priv->globalMotion;
+        jobGlobal.computeJobDescriptor.uavTextureMips[0] = 0;
+        std::wcscpy(jobGlobal.computeJobDescriptor.uavTextureNames[0], L"rw_global_motion");
+
+        jobGlobal.computeJobDescriptor.uavTextures[1] = sceneChange;
+        jobGlobal.computeJobDescriptor.uavTextureMips[1] = 0;
+        std::wcscpy(jobGlobal.computeJobDescriptor.uavTextureNames[1], L"rw_scene_change_detection");
+
+        jobGlobal.computeJobDescriptor.cbs[0] = priv->constantBuffer;
+        std::wcscpy(jobGlobal.computeJobDescriptor.cbNames[0], L"cbOpticalFlow");
+
+        err = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &jobGlobal);
+        if (err != FFXM_OK) {
+            result = err;
+            unregisterAll();
+            return result;
+        }
+
+        // 3. Search job (hierarchical EPZS-lite optical flow vectors + temporal predictor + median filter)
         FfxmGpuJobDescription jobSearch = {};
         jobSearch.jobType = FFXM_GPU_JOB_COMPUTE;
         jobSearch.computeJobDescriptor.pipeline = priv->pipelineSearch;
@@ -312,6 +366,9 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
 
         jobSearch.computeJobDescriptor.srvTextures[1] = prevFlow;
         std::wcscpy(jobSearch.computeJobDescriptor.srvTextureNames[1], L"r_prev_optical_flow");
+
+        jobSearch.computeJobDescriptor.srvTextures[2] = priv->globalMotion;
+        std::wcscpy(jobSearch.computeJobDescriptor.srvTextureNames[2], L"r_global_motion");
 
         jobSearch.computeJobDescriptor.uavTextures[0] = regFlowVector;
         jobSearch.computeJobDescriptor.uavTextureMips[0] = 0;
@@ -359,6 +416,10 @@ FfxmErrorCode ffxmOpticalflowContextDestroy(FfxmOpticalflowContext* context)
             priv->backendInterface.fpDestroyPipeline(&priv->backendInterface, &priv->pipelinePrepare, priv->effectContextId);
             priv->pipelinePrepare.pipeline = nullptr;
         }
+        if (priv->pipelineGlobal.pipeline) {
+            priv->backendInterface.fpDestroyPipeline(&priv->backendInterface, &priv->pipelineGlobal, priv->effectContextId);
+            priv->pipelineGlobal.pipeline = nullptr;
+        }
         if (priv->pipelineSearch.pipeline) {
             priv->backendInterface.fpDestroyPipeline(&priv->backendInterface, &priv->pipelineSearch, priv->effectContextId);
             priv->pipelineSearch.pipeline = nullptr;
@@ -379,6 +440,10 @@ FfxmErrorCode ffxmOpticalflowContextDestroy(FfxmOpticalflowContext* context)
         if (priv->sceneChangeHist.internalIndex != -1) {
             priv->backendInterface.fpDestroyResource(&priv->backendInterface, priv->sceneChangeHist);
             priv->sceneChangeHist.internalIndex = -1;
+        }
+        if (priv->globalMotion.internalIndex != -1) {
+            priv->backendInterface.fpDestroyResource(&priv->backendInterface, priv->globalMotion);
+            priv->globalMotion.internalIndex = -1;
         }
     }
 

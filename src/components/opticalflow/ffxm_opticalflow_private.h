@@ -37,7 +37,9 @@ struct FfxmOpticalflowContext_Private {
     // Ping-pong 1/4-res optical flow vectors for EPZS-lite temporal predictor.
     FfxmResourceInternal               prevOpticalFlow[2];
     FfxmResourceInternal               sceneChangeHist;
+    FfxmResourceInternal               globalMotion;
     FfxmPipelineState                  pipelinePrepare;
+    FfxmPipelineState                  pipelineGlobal;
     FfxmPipelineState                  pipelineSearch;
     FfxmConstantBuffer                 constantBuffer;
 };
