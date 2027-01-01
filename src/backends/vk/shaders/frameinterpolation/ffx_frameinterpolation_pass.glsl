@@ -139,8 +139,8 @@ void main()
     const bool hasGameMv = dot(gameMv, gameMv) > 1e-7;
     float currDepth = textureLod(sampler2D(r_dilated_depth, s_PointClamp), uv, 0.0).r;
     float prevDepth = uintBitsToFloat(textureLod(usampler2D(r_reconstructed_prev_nearest_depth, s_PointClamp), uvPrev, 0.0).r);
-    float dc = max(currDepth + cbFrameInterpolation.fDepthLinearA, 1e-5);
-    float dp = max(prevDepth + cbFrameInterpolation.fDepthLinearA, 1e-5);
+    float dc = max(abs(currDepth + cbFrameInterpolation.fDepthLinearA), 1e-5);
+    float dp = max(abs(prevDepth + cbFrameInterpolation.fDepthLinearA), 1e-5);
     float relDepthDelta = abs(dp - dc) / max(min(dc, dp), 1e-5);
 
     FI_H depthDisocc = FI_H(smoothstep(cbFrameInterpolation.fDepthThreshold * 0.5,

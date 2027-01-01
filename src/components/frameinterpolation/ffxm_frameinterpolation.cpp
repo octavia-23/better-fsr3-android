@@ -192,17 +192,23 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
     constants.fMotionScale = 1.0f;
 
     if (dispatchDescription->cameraNear > 0.0f && dispatchDescription->cameraFar > dispatchDescription->cameraNear) {
-        // linearZ = fDepthLinearB / (deviceDepth + fDepthLinearA), independent of clip ratios / reversed-Z.
+        // linearZ = fDepthLinearB / abs(deviceDepth + fDepthLinearA), exact for all 4
+        // Vulkan [0, 1] depth projections:
+        //   Standard finite:   d = f/(f-n)*(1 - n/z) => A = -f/(f-n), B = n*f/(f-n)
+        //   Standard infinite: d = 1 - n/z           => A = -1,       B = n
+        //   Reversed finite:   d = n/(f-n)*(f/z - 1) => A =  n/(f-n), B = n*f/(f-n)
+        //   Reversed infinite: d = n/z               => A =  0,       B = n
         const bool inverted = (dispatchDescription->depthFlags & FFXM_FRAMEINTERPOLATION_DEPTH_INVERTED) != 0;
         const bool infinite = (dispatchDescription->depthFlags & FFXM_FRAMEINTERPOLATION_DEPTH_INFINITE) != 0;
-        float fMin = dispatchDescription->cameraNear;
-        float fMax = dispatchDescription->cameraFar;
-        if (inverted) std::swap(fMin, fMax);
-        const float fQ = (fabsf(fMin - fMax) > 1e-7f) ? (fMax / (fMin - fMax)) : 0.0f;
-        const float c = (inverted != infinite) ? (0.0f + FLT_EPSILON) : (-1.0f - FLT_EPSILON);
-        const float e = infinite ? fMax : (inverted ? fQ * fMin : -fMin - FLT_EPSILON);
-        constants.fDepthLinearA = c;
-        constants.fDepthLinearB = e;
+        const float n = dispatchDescription->cameraNear;
+        const float f = dispatchDescription->cameraFar;
+        if (inverted) {
+            constants.fDepthLinearA = infinite ? 0.0f : (n / (f - n));
+            constants.fDepthLinearB = infinite ? n    : ((n * f) / (f - n));
+        } else {
+            constants.fDepthLinearA = infinite ? -1.0f : (-f / (f - n));
+            constants.fDepthLinearB = infinite ?  n    : ((n * f) / (f - n));
+        }
         constants.fDepthThreshold = 0.15f; // relative view-space depth change
     } else {
         // Legacy normalized depth [0..1] fallback for callers without camera planes.
@@ -286,6 +292,10 @@ FfxmErrorCode ffxmFrameInterpolationContextDispatch(
         }
         if (result == FFXM_OK && dispatchDescription->sceneChangeDetection.resource) {
             result = reg(&dispatchDescription->sceneChangeDetection, &regSceneChange);
+        } else {
+            // Fall back to the validated R32_UINT depth resource so utexture2D binding
+            // never aliases static resource slot 0 (historyColor[0]).
+            regSceneChange = regPrevDepth;
         }
         if (result == FFXM_OK && useExternalPrevHistory) {
             result = reg(&dispatchDescription->prevHudLessColor, &regExternalPrev);

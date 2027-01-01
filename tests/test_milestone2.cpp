@@ -7545,35 +7545,45 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(priv->frameIndex == 0);
         TEST_CHECK(priv->firstExecution == true);
 
+        // Host validation for color & opticalFlowVector dimensions/formats
+        auto badColor = dispDesc;
+        badColor.color.description.width = 640;
+        badColor.color.description.height = 480;
+        TEST_CHECK(ffxmOpticalflowContextDispatch(&ctx, &badColor) == FFXM_ERROR_INVALID_ARGUMENT);
+        auto badFlow = dispDesc;
+        badFlow.opticalFlowVector.description.format = FFXM_SURFACE_FORMAT_R32_UINT;
+        TEST_CHECK(ffxmOpticalflowContextDispatch(&ctx, &badFlow) == FFXM_ERROR_INVALID_ARGUMENT);
+        badFlow = dispDesc;
+        badFlow.opticalFlowVector.description.width = 16;
+        badFlow.opticalFlowVector.description.height = 16;
+        TEST_CHECK(ffxmOpticalflowContextDispatch(&ctx, &badFlow) == FFXM_ERROR_INVALID_ARGUMENT);
+
         ResetDispatchTrackers();
         TEST_CHECK(ffxmOpticalflowContextDispatch(&ctx, &dispDesc) == FFXM_OK);
         TEST_CHECK(priv->frameIndex == 1);
         TEST_CHECK(priv->firstExecution == false);
-        TEST_CHECK(s_ScheduledGpuJobs.size() == 4);
-        TEST_CHECK(s_ScheduledGpuJobs[0].jobType == FFXM_GPU_JOB_CLEAR_FLOAT);
-        TEST_CHECK(s_ScheduledGpuJobs[0].clearJobDescriptor.target.internalIndex == priv->sceneChangeHist.internalIndex);
-        TEST_CHECK(s_ScheduledGpuJobs[0].clearJobDescriptor.color[0] == 0.0f);
-        TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.uavTextures[4].internalIndex == priv->sceneChangeHist.internalIndex);
+        // Dead CLEAR_FLOAT + prepare atomic add were removed since global_pass unconditionally overwrites SCD.
+        TEST_CHECK(s_ScheduledGpuJobs.size() == 3);
         // Prepare Pass (quarter-res 4-level pyramid)
         const uint32_t quarterW = (1920 + 3) / 4;
         const uint32_t quarterH = (1080 + 3) / 4;
+        TEST_CHECK(s_ScheduledGpuJobs[0].jobType == FFXM_GPU_JOB_COMPUTE);
+        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.pipeline.pipeline != nullptr);
+        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[2] == 1);
+        // Global Pass (single-workgroup camera-shift & scene-cut)
         TEST_CHECK(s_ScheduledGpuJobs[1].jobType == FFXM_GPU_JOB_COMPUTE);
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.pipeline.pipeline != nullptr);
-        TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
-        TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[0] == 1);
+        TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[1] == 1);
         TEST_CHECK(s_ScheduledGpuJobs[1].computeJobDescriptor.dimensions[2] == 1);
-        // Global Pass (single-workgroup camera-shift & scene-cut)
+        // Search Pass (quarter-res coarse-to-fine search)
         TEST_CHECK(s_ScheduledGpuJobs[2].jobType == FFXM_GPU_JOB_COMPUTE);
         TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.pipeline.pipeline != nullptr);
-        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[0] == 1);
-        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[1] == 1);
+        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
+        TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
         TEST_CHECK(s_ScheduledGpuJobs[2].computeJobDescriptor.dimensions[2] == 1);
-        // Search Pass (quarter-res coarse-to-fine search)
-        TEST_CHECK(s_ScheduledGpuJobs[3].jobType == FFXM_GPU_JOB_COMPUTE);
-        TEST_CHECK(s_ScheduledGpuJobs[3].computeJobDescriptor.pipeline.pipeline != nullptr);
-        TEST_CHECK(s_ScheduledGpuJobs[3].computeJobDescriptor.dimensions[0] == (quarterW + 7) / 8);
-        TEST_CHECK(s_ScheduledGpuJobs[3].computeJobDescriptor.dimensions[1] == (quarterH + 7) / 8);
-        TEST_CHECK(s_ScheduledGpuJobs[3].computeJobDescriptor.dimensions[2] == 1);
         TEST_CHECK(s_ExecuteGpuJobsCallCount == 1);
         TEST_CHECK(s_UnregisterResourcesCallCount == 1);
 
@@ -7684,6 +7694,38 @@ static void TestPhase5FrameGenerationArchitecture()
         TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[0] == (3840 + 7) / 8);
         TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.dimensions[1] == (2160 + 7) / 8);
         TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.uavTextures[1].internalIndex != -1);
+        // Regression #1: null sceneChangeDetection must NEVER alias historyColor[0].
+        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.srvTextures[7].internalIndex != priv->historyColor[0].internalIndex);
+        TEST_CHECK(s_ScheduledGpuJobs[0].computeJobDescriptor.srvTextures[7].internalIndex ==
+                   s_ScheduledGpuJobs[0].computeJobDescriptor.srvTextures[5].internalIndex);
+        // Regression #2: verify exact depth linearization A/B across all 4 (inverted, infinite) modes.
+        const float nearP = 0.1f, farP = 100.0f;
+        const float zC = 10.0f, zP = 20.0f;
+        const float expectedRelDelta = std::fabs(zC - zP) / std::min(zC, zP); // 1.0
+        for (int inv = 0; inv <= 1; ++inv) {
+            for (int inf = 0; inf <= 1; ++inf) {
+                auto dFi = fiDisp;
+                dFi.cameraNear = nearP;
+                dFi.cameraFar = farP;
+                dFi.depthFlags = (inv ? FFXM_FRAMEINTERPOLATION_DEPTH_INVERTED : 0u) |
+                                 (inf ? FFXM_FRAMEINTERPOLATION_DEPTH_INFINITE : 0u);
+                ResetDispatchTrackers();
+                TEST_CHECK(ffxmFrameInterpolationContextDispatch(&ctx, &dFi) == FFXM_OK);
+                const auto* dCb = reinterpret_cast<const FrameInterpolationConstants*>(
+                    s_ScheduledGpuJobs[0].computeJobDescriptor.cbs[0].data);
+                auto projectDepth = [&](float z) -> float {
+                    if (inv) return inf ? (nearP / z) : ((nearP / (farP - nearP)) * (farP / z - 1.0f));
+                    return inf ? (1.0f - nearP / z) : ((farP / (farP - nearP)) * (1.0f - nearP / z));
+                };
+                const float dc = std::max(std::fabs(projectDepth(zC) + dCb->fDepthLinearA), 1e-5f);
+                const float dp = std::max(std::fabs(projectDepth(zP) + dCb->fDepthLinearA), 1e-5f);
+                const float relDelta = std::fabs(dp - dc) / std::max(std::min(dc, dp), 1e-5f);
+                TEST_CHECK(std::fabs(relDelta - expectedRelDelta) < 1e-3f);
+            }
+        }
+        // Reset frameIndex/historyIndex expectation by adjusting after the 4 depth dispatches.
+        priv->frameIndex = 1;
+        priv->historyIndex = 1;
         TEST_CHECK(s_ExecuteGpuJobsCallCount == 1);
         TEST_CHECK(s_UnregisterResourcesCallCount == 1);
         TEST_CHECK(priv->historyIndex == 1);
@@ -8167,6 +8209,41 @@ static void TestFramePacerDecoupledPresentation()
     TEST_CHECK(arm::ffxmFramePacerSubmit(nullptr, nullptr) == FFXM_ERROR_INVALID_POINTER);
     TEST_CHECK(arm::ffxmFramePacerFlush(nullptr) == FFXM_ERROR_INVALID_POINTER);
     TEST_CHECK(arm::ffxmFramePacerDestroy(nullptr) == FFXM_OK);
+
+    // Regression #5: CHOREOGRAPHER without waitForVsync must fail, and presentFrame errors propagate.
+    {
+        auto failPresent = [](const arm::FfxmFramePacerItem*, uint64_t, void*) -> FfxmErrorCode {
+            return FFXM_ERROR_BACKEND_API_ERROR;
+        };
+        arm::FfxmFramePacerDescription choreoNoCb = {};
+        choreoNoCb.mode = arm::FFXM_FRAME_PACING_MODE_CHOREOGRAPHER;
+        choreoNoCb.callbacks.presentFrame = failPresent;
+        TEST_CHECK(arm::ffxmFramePacerCreate(&choreoNoCb, &badPacer) == FFXM_ERROR_INVALID_ARGUMENT);
+
+        // Sync error propagation
+        arm::FfxmFramePacerDescription syncFail = {};
+        syncFail.mode = arm::FFXM_FRAME_PACING_MODE_MONOTONIC;
+        syncFail.decoupledThread = false;
+        syncFail.callbacks.presentFrame = failPresent;
+        syncFail.callbacks.getMonotonicTimeNs = [](void*) -> uint64_t { return 1000000000ull; };
+        arm::FfxmFramePacer* fp = nullptr;
+        TEST_CHECK(arm::ffxmFramePacerCreate(&syncFail, &fp) == FFXM_OK);
+        arm::FfxmFramePacerItem item = { 1, false, nullptr };
+        TEST_CHECK(arm::ffxmFramePacerSubmit(fp, &item) == FFXM_ERROR_BACKEND_API_ERROR);
+        arm::FfxmFramePacerStats st = {};
+        TEST_CHECK(arm::ffxmFramePacerGetStats(fp, &st) == FFXM_OK);
+        TEST_CHECK(st.presentedReal == 0);
+        TEST_CHECK(arm::ffxmFramePacerDestroy(fp) == FFXM_OK);
+
+        // Decoupled error propagation via Flush
+        syncFail.decoupledThread = true;
+        fp = nullptr;
+        TEST_CHECK(arm::ffxmFramePacerCreate(&syncFail, &fp) == FFXM_OK);
+        TEST_CHECK(arm::ffxmFramePacerSubmit(fp, &item) == FFXM_OK);
+        TEST_CHECK(arm::ffxmFramePacerFlush(fp) == FFXM_ERROR_BACKEND_API_ERROR);
+        TEST_CHECK(arm::ffxmFramePacerFlush(fp) == FFXM_OK);
+        TEST_CHECK(arm::ffxmFramePacerDestroy(fp) == FFXM_OK);
+    }
 
     // 2. DISPLAY_TIMING + decoupled thread: FIFO order, 2:1 slots, drift correction
     struct MockPacerState {

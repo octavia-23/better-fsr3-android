@@ -403,6 +403,7 @@ typedef struct BackendContext_VK {
     FfxmVkProfilingDescription profilingDesc = {};
 
     VkPipelineCache         pipelineCache = VK_NULL_HANDLE;
+    VkDeviceSize            nonCoherentAtomSize = 1;
     BackendExtras_VK*       extras = nullptr;
 
 } BackendContext_VK;
@@ -1314,12 +1315,51 @@ void copyResourceState(BackendContext_VK::Resource* backendResource, const FfxmR
     }
 }
 
+static inline void flushNonCoherentRange(
+    BackendContext_VK* backendContext,
+    VkDeviceMemory memory,
+    VkDeviceSize offset,
+    VkDeviceSize size,
+    VkDeviceSize allocationSize)
+{
+    const VkDeviceSize atomSize = backendContext->nonCoherentAtomSize > 0 ? backendContext->nonCoherentAtomSize : 1;
+    const VkDeviceSize alignedOffset = (offset / atomSize) * atomSize;
+    const VkDeviceSize endOffset = offset + size;
+    VkDeviceSize alignedEnd = ((endOffset + atomSize - 1) / atomSize) * atomSize;
+    if (allocationSize > 0 && alignedEnd > allocationSize) {
+        alignedEnd = allocationSize;
+    }
+
+    VkMappedMemoryRange memoryRange = {};
+    memoryRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    memoryRange.memory = memory;
+    memoryRange.offset = alignedOffset;
+    memoryRange.size = alignedEnd - alignedOffset;
+
+    backendContext->vkFunctionTable.vkFlushMappedMemoryRanges(backendContext->device, 1, &memoryRange);
+}
+
 void addBarrier(BackendContext_VK* backendContext, FfxmResourceInternal* resource, FfxmResourceStates newState)
 {
     FFXM_ASSERT(NULL != backendContext);
     FFXM_ASSERT(NULL != resource);
 
+    if (resource->internalIndex < 0)
+    {
+        return;
+    }
+
     BackendContext_VK::Resource& ffxmResource = backendContext->pResources[resource->internalIndex];
+
+    // Skip the reserved null sentinel slot (index 0 per effect context) so VK_NULL_HANDLE
+    // is never passed to vkCmdPipelineBarrier for unbound optional resources.
+    if ((static_cast<FfxmUInt32>(resource->internalIndex) % FFXM_MAX_RESOURCE_COUNT) == 0 &&
+        ((ffxmResource.resourceDescription.type == FFXM_RESOURCE_TYPE_BUFFER)
+             ? (ffxmResource.bufferResource == VK_NULL_HANDLE)
+             : (ffxmResource.imageResource == VK_NULL_HANDLE)))
+    {
+        return;
+    }
 
     // Consecutive transfer writes still need a dependency when the layout
     // stays unchanged, such as an initialization upload followed by a clear.
@@ -1331,6 +1371,11 @@ void addBarrier(BackendContext_VK* backendContext, FfxmResourceInternal* resourc
 
     if (ffxmResource.resourceDescription.type == FFXM_RESOURCE_TYPE_BUFFER)
     {
+        if (backendContext->scheduledBufferBarrierCount >= FFXM_MAX_BARRIERS)
+        {
+            FFXM_ASSERT_MESSAGE(false, "ffxmInterface: Vulkan: Buffer barrier array capacity (FFXM_MAX_BARRIERS) exceeded.");
+            return;
+        }
         VkBuffer vkResource = ffxmResource.bufferResource;
         VkBufferMemoryBarrier* barrier = &backendContext->bufferMemoryBarriers[backendContext->scheduledBufferBarrierCount];
 
@@ -1355,6 +1400,11 @@ void addBarrier(BackendContext_VK* backendContext, FfxmResourceInternal* resourc
     }
     else
     {
+        if (backendContext->scheduledImageBarrierCount >= FFXM_MAX_BARRIERS)
+        {
+            FFXM_ASSERT_MESSAGE(false, "ffxmInterface: Vulkan: Image barrier array capacity (FFXM_MAX_BARRIERS) exceeded.");
+            return;
+        }
         VkImage vkResource = ffxmResource.imageResource;
         VkImageMemoryBarrier* barrier = &backendContext->imageMemoryBarriers[backendContext->scheduledImageBarrierCount];
 
@@ -1680,6 +1730,12 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
 #endif
         }
 
+        VkPhysicalDeviceProperties2 deviceProps2 = {};
+        deviceProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        vkGetPhysicalDeviceProperties2(backendContext->physicalDevice, &deviceProps2);
+        backendContext->nonCoherentAtomSize =
+            deviceProps2.properties.limits.nonCoherentAtomSize > 0 ? deviceProps2.properties.limits.nonCoherentAtomSize : 1;
+
         // create a global descriptor pool to hold all descriptors we'll need
         VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {};
         VkDescriptorPoolSize poolSizes[] = {
@@ -1701,6 +1757,30 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
             return FFXM_ERROR_BACKEND_API_ERROR;
         }
 
+        bool ringBufferMapped = false;
+        auto cleanupPartialBackendResources = [&]() {
+            if (ringBufferMapped && backendContext->ringBufferMemory != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkUnmapMemory(backendContext->device, backendContext->ringBufferMemory);
+                ringBufferMapped = false;
+            }
+            for (FfxmUInt32 j = 0; j < FFXM_RING_BUFFER_SIZE * s_MaxEffectContexts; ++j) {
+                BackendContext_VK::UniformBuffer& ub = backendContext->pRingBuffer[j];
+                if (ub.bufferResource != VK_NULL_HANDLE) {
+                    backendContext->vkFunctionTable.vkDestroyBuffer(backendContext->device, ub.bufferResource, VK_NULL_HANDLE);
+                    ub.bufferResource = VK_NULL_HANDLE;
+                }
+                ub.pData = nullptr;
+            }
+            if (backendContext->ringBufferMemory != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkFreeMemory(backendContext->device, backendContext->ringBufferMemory, VK_NULL_HANDLE);
+                backendContext->ringBufferMemory = VK_NULL_HANDLE;
+            }
+            if (backendContext->descriptorPool != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkDestroyDescriptorPool(backendContext->device, backendContext->descriptorPool, VK_NULL_HANDLE);
+                backendContext->descriptorPool = VK_NULL_HANDLE;
+            }
+        };
+
         // allocate ring buffer of uniform buffers
         {
             for (FfxmUInt32 i = 0; i < FFXM_RING_BUFFER_SIZE * s_MaxEffectContexts; i++)
@@ -1713,6 +1793,7 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
                 bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
                 if (backendContext->vkFunctionTable.vkCreateBuffer(backendContext->device, &bufferInfo, NULL, &uBuffer.bufferResource) != VK_SUCCESS) {
+                    cleanupPartialBackendResources();
                     return FFXM_ERROR_BACKEND_API_ERROR;
                 }
             }
@@ -1733,6 +1814,7 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
                 allocInfo.memoryTypeIndex = findMemoryTypeIndex(backendContext->physicalDevice, memRequirements, requiredMemoryProperties, backendContext->ringBufferMemoryProperties);
 
                 if (allocInfo.memoryTypeIndex == UINT32_MAX) {
+                    cleanupPartialBackendResources();
                     return FFXM_ERROR_BACKEND_API_ERROR;
                 }
             }
@@ -1740,6 +1822,7 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
             VkResult result = backendContext->vkFunctionTable.vkAllocateMemory(backendContext->device, &allocInfo, nullptr, &backendContext->ringBufferMemory);
 
             if (result != VK_SUCCESS) {
+                cleanupPartialBackendResources();
                 switch (result) {
                 case(VK_ERROR_OUT_OF_HOST_MEMORY):
                 case(VK_ERROR_OUT_OF_DEVICE_MEMORY):
@@ -1753,8 +1836,10 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
             uint8_t* pData = nullptr;
 
             if (backendContext->vkFunctionTable.vkMapMemory(backendContext->device, backendContext->ringBufferMemory, 0, s_MaxEffectContexts * FFXM_RING_BUFFER_MEM_BLOCK_SIZE, 0, reinterpret_cast<void**>(&pData)) != VK_SUCCESS) {
+                cleanupPartialBackendResources();
                 return FFXM_ERROR_BACKEND_API_ERROR;
             }
+            ringBufferMapped = true;
 
             // bind each FFXM_BUFFER_SIZE-byte block to the ubos
             for (FfxmUInt32 i = 0; i < s_MaxEffectContexts * FFXM_RING_BUFFER_SIZE; i++)
@@ -1768,6 +1853,7 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
                 uBuffer.pData = pData + FFXM_BUFFER_SIZE * i;
 
                 if (backendContext->vkFunctionTable.vkBindBufferMemory(backendContext->device, uBuffer.bufferResource, backendContext->ringBufferMemory, FFXM_BUFFER_SIZE * i) != VK_SUCCESS) {
+                    cleanupPartialBackendResources();
                     return FFXM_ERROR_BACKEND_API_ERROR;
                 }
             }
@@ -1798,7 +1884,14 @@ FfxmErrorCode CreateBackendContextVK(FfxmInterface* backendInterface, FfxmUInt32
     // Reset everything accordingly
     BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[freeSlot];
     effectContext.active = true;
-    effectContext.nextStaticResource = (freeSlot * FFXM_MAX_RESOURCE_COUNT);
+    // Reserve slot (freeSlot * FFXM_MAX_RESOURCE_COUNT) as the null sentinel (index 0 for ctx 0)
+    // so RegisterResourceVK(nullptr) never aliases a real static resource.
+    const FfxmUInt32 nullSlot = freeSlot * FFXM_MAX_RESOURCE_COUNT;
+    backendContext->pResources[nullSlot] = {};
+    backendContext->pResources[nullSlot].srvViewIndex = -1;
+    backendContext->pResources[nullSlot].uavViewIndex = -1;
+    backendContext->pResources[nullSlot].aliasingHeapIndex = -1;
+    effectContext.nextStaticResource = nullSlot + 1;
     effectContext.nextDynamicResource = getDynamicResourcesStartIndex(freeSlot);
     effectContext.nextStaticResourceView = (freeSlot * FFXM_MAX_QUEUED_FRAMES * FFXM_MAX_RESOURCE_COUNT * 2);
     for (FfxmUInt32 frameIndex = 0; frameIndex < FFXM_MAX_QUEUED_FRAMES; ++frameIndex)
@@ -1909,7 +2002,7 @@ FfxmErrorCode DestroyBackendContextVK(FfxmInterface* backendInterface, FfxmUInt3
 
     // Delete any resources allocated by this context
     BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[effectContextId];
-	for(FfxmUInt32 currentStaticResourceIndex = effectContextId * FFXM_MAX_RESOURCE_COUNT; currentStaticResourceIndex < effectContext.nextStaticResource; ++currentStaticResourceIndex)
+	for(FfxmUInt32 currentStaticResourceIndex = effectContextId * FFXM_MAX_RESOURCE_COUNT + 1; currentStaticResourceIndex < effectContext.nextStaticResource; ++currentStaticResourceIndex)
 	{
 
         if (backendContext->pResources[currentStaticResourceIndex].imageResource != VK_NULL_HANDLE) {
@@ -2075,6 +2168,7 @@ FfxmErrorCode CreateResourceVK(
             void* data = NULL;
 
             if (backendContext->vkFunctionTable.vkMapMemory(backendContext->device, backendResource->deviceMemory, 0, createResourceDescription->initDataSize, 0, &data) != VK_SUCCESS) {
+                rollbackBuffer();
                 return FFXM_ERROR_BACKEND_API_ERROR;
             }
 
@@ -2083,12 +2177,12 @@ FfxmErrorCode CreateResourceVK(
             // flush mapped range if memory type is not coherant
             if ((backendResource->memoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0)
             {
-                VkMappedMemoryRange memoryRange = {};
-                memoryRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-                memoryRange.memory = backendResource->deviceMemory;
-                memoryRange.size = createResourceDescription->initDataSize;
-
-                backendContext->vkFunctionTable.vkFlushMappedMemoryRanges(backendContext->device, 1, &memoryRange);
+                flushNonCoherentRange(
+                    backendContext,
+                    backendResource->deviceMemory,
+                    0,
+                    createResourceDescription->initDataSize,
+                    backendResource->memorySize);
             }
 
             backendContext->vkFunctionTable.vkUnmapMemory(backendContext->device, backendResource->deviceMemory);
@@ -2229,6 +2323,16 @@ FfxmErrorCode CreateResourceVK(
         VkResult srvRes = backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &imageViewCreateInfo, NULL, &backendContext->pResourceViews[backendResource->srvViewIndex].imageView);
         if (srvRes != VK_SUCCESS) {
             FFXM_VK_LOGE("vkCreateImageView (SRV) failed: %d, format %d", (int)srvRes, (int)imageViewCreateInfo.format);
+            backendContext->pResourceViews[backendResource->srvViewIndex].imageView = VK_NULL_HANDLE;
+            backendResource->srvViewIndex = -1;
+            --effectContext.nextStaticResourceView;
+            if (backendResource->imageResource != VK_NULL_HANDLE) {
+                backendContext->vkFunctionTable.vkDestroyImage(backendContext->device, backendResource->imageResource, nullptr);
+                backendResource->imageResource = VK_NULL_HANDLE;
+            }
+            freeDeviceMemory(backendContext, backendResource);
+            --effectContext.nextStaticResource;
+            outResource->internalIndex = -1;
             return FFXM_ERROR_BACKEND_API_ERROR;
         }
 #ifdef _DEBUG
@@ -2254,6 +2358,27 @@ FfxmErrorCode CreateResourceVK(
                 VkResult uavRes = backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &imageViewCreateInfo, NULL, &backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView);
                 if (uavRes != VK_SUCCESS) {
                     FFXM_VK_LOGE("vkCreateImageView (UAV mip %u/%u) failed: %d, format %d", mip, backendResource->resourceDescription.mipCount, (int)uavRes, (int)imageViewCreateInfo.format);
+                    for (FfxmUInt32 m = 0; m < mip; ++m) {
+                        if (backendContext->pResourceViews[backendResource->uavViewIndex + m].imageView != VK_NULL_HANDLE) {
+                            backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[backendResource->uavViewIndex + m].imageView, nullptr);
+                            backendContext->pResourceViews[backendResource->uavViewIndex + m].imageView = VK_NULL_HANDLE;
+                        }
+                    }
+                    backendResource->uavViewIndex = -1;
+                    backendResource->uavViewCount = 0;
+                    if (backendContext->pResourceViews[backendResource->srvViewIndex].imageView != VK_NULL_HANDLE) {
+                        backendContext->vkFunctionTable.vkDestroyImageView(backendContext->device, backendContext->pResourceViews[backendResource->srvViewIndex].imageView, nullptr);
+                        backendContext->pResourceViews[backendResource->srvViewIndex].imageView = VK_NULL_HANDLE;
+                    }
+                    backendResource->srvViewIndex = -1;
+                    --effectContext.nextStaticResourceView;
+                    if (backendResource->imageResource != VK_NULL_HANDLE) {
+                        backendContext->vkFunctionTable.vkDestroyImage(backendContext->device, backendResource->imageResource, nullptr);
+                        backendResource->imageResource = VK_NULL_HANDLE;
+                    }
+                    freeDeviceMemory(backendContext, backendResource);
+                    --effectContext.nextStaticResource;
+                    outResource->internalIndex = -1;
                     return FFXM_ERROR_BACKEND_API_ERROR;
                 }
 #ifdef _DEBUG
@@ -3001,7 +3126,10 @@ FfxmErrorCode CreateComputePipelineVK(FfxmInterface* backendInterface,
             allocateInfo.descriptorSetCount = numDescriptorSets;
             allocateInfo.pSetLayouts = pPipelineLayout->descriptorSetLayout;
 
-            backendContext->vkFunctionTable.vkAllocateDescriptorSets(backendContext->device, &allocateInfo, pPipelineLayout->descriptorSets[i]);
+            if (backendContext->vkFunctionTable.vkAllocateDescriptorSets(backendContext->device, &allocateInfo, pPipelineLayout->descriptorSets[i]) != VK_SUCCESS) {
+                cleanupPartialComputePipeline(VK_NULL_HANDLE);
+                return FFXM_ERROR_BACKEND_API_ERROR;
+            }
         }
     }
 
@@ -3367,7 +3495,10 @@ FfxmErrorCode CreateGraphicsPipelineVK(FfxmInterface* backendInterface,
         allocateInfo.descriptorSetCount = numDescriptorSets;
         allocateInfo.pSetLayouts = pPipelineLayout->descriptorSetLayout;
 
-        backendContext->vkFunctionTable.vkAllocateDescriptorSets(backendContext->device, &allocateInfo, pPipelineLayout->descriptorSets[i]);
+        if (backendContext->vkFunctionTable.vkAllocateDescriptorSets(backendContext->device, &allocateInfo, pPipelineLayout->descriptorSets[i]) != VK_SUCCESS) {
+            cleanupPartialGraphicsPipeline();
+            return FFXM_ERROR_BACKEND_API_ERROR;
+        }
     }
 
     // create the pipeline layout
@@ -4155,15 +4286,12 @@ static FfxmErrorCode executeGpuJobCompute(BackendContext_VK* backendContext, Ffx
             // flush mapped range if memory type is not coherent
             if ((backendContext->ringBufferMemoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0)
             {
-                VkMappedMemoryRange memoryRange;
-                memset(&memoryRange, 0, sizeof(memoryRange));
-
-                memoryRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-                memoryRange.memory = backendContext->ringBufferMemory;
-                memoryRange.offset = FFXM_BUFFER_SIZE * backendContext->ringBufferBase;
-                memoryRange.size = dataSize;
-
-                backendContext->vkFunctionTable.vkFlushMappedMemoryRanges(backendContext->device, 1, &memoryRange);
+                flushNonCoherentRange(
+                    backendContext,
+                    backendContext->ringBufferMemory,
+                    static_cast<VkDeviceSize>(FFXM_BUFFER_SIZE) * backendContext->ringBufferBase,
+                    dataSize,
+                    static_cast<VkDeviceSize>(s_MaxEffectContexts) * FFXM_RING_BUFFER_MEM_BLOCK_SIZE);
             }
         }
 
@@ -4351,15 +4479,12 @@ static FfxmErrorCode executeGpuJobFragment(BackendContext_VK* backendContext, Ff
             // flush mapped range if memory type is not coherent
             if ((backendContext->ringBufferMemoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0)
             {
-                VkMappedMemoryRange memoryRange;
-                memset(&memoryRange, 0, sizeof(memoryRange));
-
-                memoryRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-                memoryRange.memory = backendContext->ringBufferMemory;
-                memoryRange.offset = FFXM_BUFFER_SIZE * backendContext->ringBufferBase;
-                memoryRange.size = dataSize;
-
-                backendContext->vkFunctionTable.vkFlushMappedMemoryRanges(backendContext->device, 1, &memoryRange);
+                flushNonCoherentRange(
+                    backendContext,
+                    backendContext->ringBufferMemory,
+                    static_cast<VkDeviceSize>(FFXM_BUFFER_SIZE) * backendContext->ringBufferBase,
+                    dataSize,
+                    static_cast<VkDeviceSize>(s_MaxEffectContexts) * FFXM_RING_BUFFER_MEM_BLOCK_SIZE);
             }
         }
 
@@ -4773,8 +4898,12 @@ FFXM_API FfxmErrorCode ExecuteGpuJobsVK(FfxmInterface* backendInterface, FfxmCom
         }
     }
 
-    // Place the start timestamp immediately before the GPU job execution loop (upscaler batch owns TOTAL_START/END)
-    if (isTotalProfiling && !isFrameGenBatch && qp != VK_NULL_HANDLE && writeTimestamp != nullptr && vkCmdBuf != VK_NULL_HANDLE)
+    // Place the start timestamp immediately before the GPU job execution loop.
+    // In PER_PASS mode, upscaler owns TOTAL_START/END so FrameGen doesn't overwrite it;
+    // in TOTAL_ONLY mode, record TOTAL_START/END for FrameGen batches too.
+    const bool writeTotalTimestamps = isTotalProfiling &&
+        (!isFrameGenBatch || backendContext->profilingDesc.mode == FFXM_GPU_PROFILING_MODE_TOTAL_ONLY);
+    if (writeTotalTimestamps && qp != VK_NULL_HANDLE && writeTimestamp != nullptr && vkCmdBuf != VK_NULL_HANDLE)
     {
         writeTimestamp(vkCmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, baseQ + FFXM_PROFILING_QUERY_TOTAL_START);
     }
@@ -4819,6 +4948,7 @@ FFXM_API FfxmErrorCode ExecuteGpuJobsVK(FfxmInterface* backendInterface, FfxmCom
                     uint32_t fgIdx = UINT32_MAX;
                     if (pl->pass == 0) fgIdx = 0;      // OpticalFlowPrepare
                     else if (pl->pass == 1) fgIdx = 1; // OpticalFlowSearch
+                    else if (pl->pass == 2) fgIdx = 3; // OpticalFlowGlobal
                     if (fgIdx < FFXM_PROFILING_FRAMEGEN_PASS_COUNT &&
                         FFXM_PROFILING_QUERY_FRAMEGEN_END(fgIdx) < backendContext->profilingDesc.maxQueryCount)
                     {
@@ -4912,7 +5042,7 @@ FFXM_API FfxmErrorCode ExecuteGpuJobsVK(FfxmInterface* backendInterface, FfxmCom
     else
     {
         // Place the end timestamp after successful execution of all jobs
-        if (isTotalProfiling && !isFrameGenBatch && qp != VK_NULL_HANDLE && writeTimestamp != nullptr && vkCmdBuf != VK_NULL_HANDLE)
+        if (writeTotalTimestamps && qp != VK_NULL_HANDLE && writeTimestamp != nullptr && vkCmdBuf != VK_NULL_HANDLE)
         {
             writeTimestamp(vkCmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, baseQ + FFXM_PROFILING_QUERY_TOTAL_END);
         }
@@ -5132,7 +5262,12 @@ FFXM_API FfxmErrorCode ffxmTestSetupBackendContextVK(
             if (outEffectContextId) *outEffectContextId = i;
             BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[i];
             effectContext.active = true;
-            effectContext.nextStaticResource = i * FFXM_MAX_RESOURCE_COUNT;
+            const FfxmUInt32 nullSlot = i * FFXM_MAX_RESOURCE_COUNT;
+            backendContext->pResources[nullSlot] = {};
+            backendContext->pResources[nullSlot].srvViewIndex = -1;
+            backendContext->pResources[nullSlot].uavViewIndex = -1;
+            backendContext->pResources[nullSlot].aliasingHeapIndex = -1;
+            effectContext.nextStaticResource = nullSlot + 1;
             effectContext.nextDynamicResource = getDynamicResourcesStartIndex(i);
             effectContext.nextStaticResourceView = i * FFXM_MAX_QUEUED_FRAMES * FFXM_MAX_RESOURCE_COUNT * 2;
             for (FfxmUInt32 frameIndex = 0; frameIndex < FFXM_MAX_QUEUED_FRAMES; ++frameIndex) {

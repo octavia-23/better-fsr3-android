@@ -18,7 +18,6 @@ layout (set = 0, binding = 2, OF_PYR_FMT) uniform writeonly image2D rw_optical_f
 layout (set = 0, binding = 3, OF_PYR_FMT) uniform writeonly image2D rw_optical_flow_pyramid_mip1;
 layout (set = 0, binding = 4, OF_PYR_FMT) uniform writeonly image2D rw_optical_flow_pyramid_mip2;
 layout (set = 0, binding = 5, OF_PYR_FMT) uniform writeonly image2D rw_optical_flow_pyramid_mip3;
-layout (set = 0, binding = 6, r32ui) uniform uimage2D rw_scene_change_detection;
 
 layout (set = 0, binding = 7, std140) uniform cbOpticalFlow_t {
     ivec2 iResolution;
@@ -122,9 +121,6 @@ void main()
         ivec2 mip3Pos = ivec2(gl_WorkGroupID.xy);
         if (mip3Pos.x < mip3Size.x && mip3Pos.y < mip3Size.y) {
             imageStore(rw_optical_flow_pyramid_mip3, mip3Pos, vec4(avg3, 0.0, 0.0));
-            if (cbOpticalFlow.uReset == 0u && abs(avg3.x - avg3.y) > cbOpticalFlow.fSceneChangeThreshold) {
-                imageAtomicAdd(rw_scene_change_detection, ivec2(0, 0), 1u);
-            }
         }
     }
 }

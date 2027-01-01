@@ -32,6 +32,7 @@ struct FfxmFramePacer {
     uint64_t lastPresentTimeNs = 0;
     uint64_t intervalCount = 0;
     double intervalSumMs = 0.0;
+    FfxmErrorCode lastPresentError = FFXM_OK;
     FfxmFramePacerStats stats = {};
 
     uint64_t nowNs() const
@@ -90,7 +91,7 @@ struct FfxmFramePacer {
         }
     }
 
-    void executePresent(const FfxmFramePacerItem& item)
+    FfxmErrorCode executePresent(const FfxmFramePacerItem& item)
     {
         const uint64_t refreshPeriodNs = queryRefreshPeriodNs();
         const uint64_t currentNowNs = nowNs();
@@ -104,7 +105,15 @@ struct FfxmFramePacer {
 
         waitUntil(desiredNs, currentNowNs);
 
-        desc.callbacks.presentFrame(&item, desiredNs, desc.callbacks.callbackUserData);
+        const FfxmErrorCode presentErr =
+            desc.callbacks.presentFrame(&item, desiredNs, desc.callbacks.callbackUserData);
+        if (presentErr != FFXM_OK) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (lastPresentError == FFXM_OK) {
+                lastPresentError = presentErr;
+            }
+            return presentErr;
+        }
 
         const uint64_t completedNs = nowNs();
         {
@@ -127,6 +136,7 @@ struct FfxmFramePacer {
                 stats.presentedReal++;
             }
         }
+        return FFXM_OK;
     }
 
     void workerLoop()
@@ -167,6 +177,9 @@ FFXM_API FfxmErrorCode ffxmFramePacerCreate(
 {
     if (!desc || !outPacer || !desc->callbacks.presentFrame) {
         return FFXM_ERROR_INVALID_POINTER;
+    }
+    if (desc->mode == FFXM_FRAME_PACING_MODE_CHOREOGRAPHER && !desc->callbacks.waitForVsync) {
+        return FFXM_ERROR_INVALID_ARGUMENT;
     }
 
     FfxmFramePacer* pacer = new FfxmFramePacer();
@@ -226,8 +239,7 @@ FFXM_API FfxmErrorCode ffxmFramePacerSubmit(
                 pacer->stats.submittedReal++;
             }
         }
-        pacer->executePresent(*item);
-        return FFXM_OK;
+        return pacer->executePresent(*item);
     }
 
     std::unique_lock<std::mutex> lock(pacer->mutex);
@@ -287,7 +299,9 @@ FFXM_API FfxmErrorCode ffxmFramePacerFlush(FfxmFramePacer* pacer)
     pacer->cvDrained.wait(lock, [pacer]() {
         return pacer->queue.empty() && !pacer->activePresent;
     });
-    return FFXM_OK;
+    const FfxmErrorCode err = pacer->lastPresentError;
+    pacer->lastPresentError = FFXM_OK;
+    return err;
 }
 
 FFXM_API FfxmErrorCode ffxmFramePacerGetStats(

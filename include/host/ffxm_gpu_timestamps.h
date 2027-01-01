@@ -30,7 +30,7 @@ typedef enum FfxmGpuProfilingMode {
 #define FFXM_PROFILING_QUERY_CLEAR_START(clrIdx) (16 + ((clrIdx) * 2))
 #define FFXM_PROFILING_QUERY_CLEAR_END(clrIdx)   (16 + ((clrIdx) * 2) + 1)
 
-#define FFXM_PROFILING_FRAMEGEN_PASS_COUNT           3
+#define FFXM_PROFILING_FRAMEGEN_PASS_COUNT           4
 #define FFXM_PROFILING_QUERY_FRAMEGEN_START(fgIdx)   (24 + ((fgIdx) * 2))
 #define FFXM_PROFILING_QUERY_FRAMEGEN_END(fgIdx)     (24 + ((fgIdx) * 2) + 1)
 
@@ -47,11 +47,12 @@ static const char* const kFfxmProfilingPassNames[FFXM_PROFILING_PASS_COUNT] = {
     "Accumulate"
 };
 
-/// Canonical names of the three Frame Generation compute passes.
+/// Canonical names of the four Frame Generation compute passes.
 static const char* const kFfxmProfilingFrameGenPassNames[FFXM_PROFILING_FRAMEGEN_PASS_COUNT] = {
     "OpticalFlowPrepare",
     "OpticalFlowSearch",
-    "FrameInterpolation"
+    "FrameInterpolation",
+    "OpticalFlowGlobal"
 };
 
 /// Canonical names of the clear operations within the FSR 3.1.4 dispatch.

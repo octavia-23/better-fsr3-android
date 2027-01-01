@@ -61,7 +61,7 @@ typedef struct FfxmFramePacerDescription {
     uint32_t                targetDisplayFps;   ///< Fallback refresh rate when getRefreshPeriodNs is NULL/0.
     uint32_t                maxQueueDepth;      ///< Bounded queue capacity (1..8; default 2 if 0).
     bool                    decoupledThread;    ///< Spawn a dedicated present thread when true.
-    bool                    dropWhenFull;       ///< If true, drop oldest/new interpolated item instead of blocking.
+    bool                    dropWhenFull;       ///< If true, drop interpolated items first; if the queue holds only real frames, drops the incoming real frame instead of blocking.
     FfxmFramePacerCallbacks callbacks;
 } FfxmFramePacerDescription;
 

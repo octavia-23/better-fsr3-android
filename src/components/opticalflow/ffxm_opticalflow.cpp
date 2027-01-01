@@ -204,6 +204,21 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
     FFXM_RETURN_ON_ERROR(dispatchDescription->opticalFlowVector.resource, FFXM_ERROR_INVALID_ARGUMENT);
 
     auto* priv = reinterpret_cast<FfxmOpticalflowContext_Private*>(context);
+    const auto& colorDesc = dispatchDescription->color.description;
+    if (colorDesc.width != 0 || colorDesc.height != 0) {
+        FFXM_RETURN_ON_ERROR(colorDesc.width == priv->contextDescription.resolution.width &&
+                             colorDesc.height == priv->contextDescription.resolution.height,
+                             FFXM_ERROR_INVALID_ARGUMENT);
+    }
+    const auto& flowDesc = dispatchDescription->opticalFlowVector.description;
+    FFXM_RETURN_ON_ERROR(flowDesc.format == FFXM_SURFACE_FORMAT_UNKNOWN ||
+                         flowDesc.format == FFXM_SURFACE_FORMAT_R16G16_FLOAT,
+                         FFXM_ERROR_INVALID_ARGUMENT);
+    if (flowDesc.width != 0 || flowDesc.height != 0) {
+        FFXM_RETURN_ON_ERROR(flowDesc.width == priv->quarterWidth &&
+                             flowDesc.height == priv->quarterHeight,
+                             FFXM_ERROR_INVALID_ARGUMENT);
+    }
     if (dispatchDescription->opticalFlowSCD.resource) {
         const auto& scdDesc = dispatchDescription->opticalFlowSCD.description;
         FFXM_RETURN_ON_ERROR(scdDesc.format == FFXM_SURFACE_FORMAT_UNKNOWN ||
@@ -266,21 +281,12 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
     const FfxmResourceInternal prevFlow    = priv->prevOpticalFlow[priv->historyIndex];
     const FfxmResourceInternal currFlow    = priv->prevOpticalFlow[1 - priv->historyIndex];
 
-    // Schedule optical flow prepare and search GPU jobs
+    // Schedule optical flow prepare, global, and search GPU jobs
     if (result == FFXM_OK && priv->backendInterface.fpScheduleGpuJob) {
-        // The shader atomically counts changed tiles for this frame only.
+        // global_pass unconditionally overwrites sceneChange with imageStore, so no pre-clear or atomic add is needed.
         const auto sceneChange = dispatchDescription->opticalFlowSCD.resource ? regFlowScd : priv->sceneChangeHist;
-        FfxmGpuJobDescription clear = {};
-        clear.jobType = FFXM_GPU_JOB_CLEAR_FLOAT;
-        clear.clearJobDescriptor.target = sceneChange;
-        FfxmErrorCode err = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &clear);
-        if (err != FFXM_OK) {
-            result = err;
-            unregisterAll();
-            return result;
-        }
 
-        // 1. Prepare job (4-level quarter-res luminance pyramid & SCD, ping-ponged writeonly)
+        // 1. Prepare job (4-level quarter-res luminance pyramid, ping-ponged writeonly)
         FfxmGpuJobDescription jobPrepare = {};
         jobPrepare.jobType = FFXM_GPU_JOB_COMPUTE;
         jobPrepare.computeJobDescriptor.pipeline = priv->pipelinePrepare;
@@ -310,14 +316,10 @@ FfxmErrorCode ffxmOpticalflowContextDispatch(
         jobPrepare.computeJobDescriptor.uavTextureMips[3] = 3;
         std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[3], L"rw_optical_flow_pyramid_mip3");
 
-        jobPrepare.computeJobDescriptor.uavTextures[4] = sceneChange;
-        jobPrepare.computeJobDescriptor.uavTextureMips[4] = 0;
-        std::wcscpy(jobPrepare.computeJobDescriptor.uavTextureNames[4], L"rw_scene_change_detection");
-
         jobPrepare.computeJobDescriptor.cbs[0] = priv->constantBuffer;
         std::wcscpy(jobPrepare.computeJobDescriptor.cbNames[0], L"cbOpticalFlow");
 
-        err = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &jobPrepare);
+        FfxmErrorCode err = priv->backendInterface.fpScheduleGpuJob(&priv->backendInterface, &jobPrepare);
         if (err != FFXM_OK) {
             result = err;
             unregisterAll();
